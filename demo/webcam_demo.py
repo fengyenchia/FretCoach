@@ -1,25 +1,4 @@
-"""FretCoach live demo (webcam or video file).
-
-Run:
-  .venv/bin/python webcam_demo.py                 # webcam 0, steel-string guitar
-  .venv/bin/python webcam_demo.py --guitar classical --chord C
-  .venv/bin/python webcam_demo.py --video clip.mp4 --headless --frames 120   # offline test, prints stats
-
-Keys (window must be focused):
-  c        calibrate: freeze the frame, then click 4 points in this order
-             1) 6th string at the nut   2) 1st string at the nut
-             3) 6th string at fret 5    4) 1st string at fret 5
-  1..8     choose chord (C G D A E Am Em Dm)
-  m        mirror view on/off
-  q / Esc  quit
-
-Design notes (see the technical report):
-  * contact point = TIP + k * (TIP - DIP); raw MediaPipe tips sit ~half a string toward the palm.
-  * the contact point is averaged over the last `window` frames in fretboard (mm) coordinates.
-  * dwell: a finger is only judged after it has stayed still for `dwell` seconds (avoids Midas touch
-    while the player is still placing fingers).
-  * errors are shown with a cross (not only red) and one text hint at a time.
-"""
+"""FretCoach webcam practice. See demo/README.md for controls."""
 from __future__ import annotations
 
 import argparse
@@ -27,19 +6,37 @@ import json
 import time
 from collections import deque
 from pathlib import Path
+from threading import Thread
 
 import cv2
 import mediapipe as mp
 import numpy as np
 
-from fretcoach import CHORDS, FINGERS, Fretboard, contact_point, fret_distance
+from chorus import DEFAULT_BPM, MAX_BPM, MIN_BPM, Practice
+from fretcoach import CHORDS, FINGERS, FINGER_NAMES, Fretboard, contact_point, fret_distance
+from fretboard_tracking import CORNER_NAMES, FretboardTracker
+from practice_view import ACCENT_BGR, CHORD_SHORTCUTS, FINGER_NUMBER, render
 
 HERE = Path(__file__).parent
 MODEL = HERE / "models" / "hand_landmarker.task"
-CALIB = HERE / "calib.json"
-CHORD_KEYS = {ord(str(i + 1)): name for i, name in enumerate(CHORDS)}
+CHORD_KEYS = dict(CHORD_SHORTCUTS)
 GUITARS = {"steel": dict(scale_mm=645.0, span_nut_mm=36.5), "classical": dict(scale_mm=650.0, span_nut_mm=43.0)}
-GREEN, RED, GREY, WHITE = (80, 200, 80), (60, 60, 230), (170, 170, 170), (255, 255, 255)
+RED, GREY, WHITE = (60, 60, 230), (170, 170, 170), (255, 255, 255)
+RAW_TIP_BLUE = (255, 180, 111)
+FINGER_MARK_OPACITY = 0.50
+TARGET_RADIUS = 8
+WINDOW = "FretCoach"
+EXIT_KEY = "\x1b"
+BPM_STEP = 5
+
+
+def play_click(accent):
+    import winsound
+
+    try:
+        winsound.Beep(1240 if accent else 840, 38)
+    except RuntimeError:
+        pass  # The visual beat remains available if Windows audio is unavailable.
 
 
 def make_video_landmarker():
@@ -53,30 +50,99 @@ def make_video_landmarker():
     return mp.tasks.vision.HandLandmarker.create_from_options(opts)
 
 
-def calibrate(frame) -> dict | None:
-    pts, names = [], ["6th @ nut", "1st @ nut", "6th @ fret 5", "1st @ fret 5"]
-    win = "calibrate"
+def window_open():
+    try:
+        return cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) >= 1
+    except cv2.error:
+        return False
+
+
+def read_key(delay):
+    return chr(cv2.waitKey(delay) & 0xFF).lower()
+
+
+def show_frame(frame, chord, practice, feedback, fullscreen, calibrating=False, *,
+               focus_bounds=None, camera_rows=None, full_camera_view=False, show_points=False):
+    _, _, w, h = cv2.getWindowImageRect(WINDOW)
+    image, camera_rect, rows, controls = render(
+        frame, chord, practice, feedback, (w, h), fullscreen, calibrating,
+        focus_bounds=focus_bounds, camera_rows=camera_rows, full_camera_view=full_camera_view, show_points=show_points,
+    )
+    cv2.imshow(WINDOW, image)
+    return camera_rect, rows, controls
+
+
+def calibrate(frame, chord, practice, fullscreen, camera_rows) -> dict | None:
+    pts = []
+    names = ("第 6 弦和琴枕的交點", "第 1 弦和琴枕的交點",
+             "第 6 弦和第 5 格品絲的交點", "第 1 弦和第 5 格品絲的交點")
+    camera_rect = None
+    full_view_button = None
+    full_camera_view = False
+    h, w = frame.shape[:2]
 
     def on_mouse(ev, x, y, *_):
-        if ev == cv2.EVENT_LBUTTONDOWN and len(pts) < 4:
-            pts.append((x, y))
+        nonlocal camera_rows, camera_rect, full_view_button, full_camera_view
+        if ev != cv2.EVENT_LBUTTONDOWN or camera_rect is None or len(pts) >= len(names):
+            return
+        if full_view_button is not None:
+            bx, by, bw, bh = full_view_button
+            if bx <= x < bx + bw and by <= y < by + bh:
+                camera_rows = (0, h)
+                full_camera_view = True
+                camera_rect = None  # Wait for the full view to be drawn before accepting clicks.
+                full_view_button = None
+                return
+        left, top, shown_w, shown_h = camera_rect
+        if left <= x < left + shown_w and top <= y < top + shown_h:
+            first_row, last_row = camera_rows
+            crop_h = last_row - first_row
+            pts.append(((x - left) * w // shown_w, first_row + (y - top) * crop_h // shown_h))
 
-    cv2.namedWindow(win)
-    cv2.setMouseCallback(win, on_mouse)
-    while len(pts) < 4:
-        img = frame.copy()
-        for p in pts:
-            cv2.circle(img, p, 5, (0, 255, 255), -1)
-        cv2.putText(img, f"click: {names[len(pts)]}   (Esc = cancel)", (12, 28),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2, cv2.LINE_AA)
-        cv2.imshow(win, img)
-        if cv2.waitKey(20) == 27:
-            cv2.destroyWindow(win)
-            return None
-    cv2.destroyWindow(win)
-    corners = dict(zip(["nut_6", "nut_1", "far_6", "far_1"], pts))
-    CALIB.write_text(json.dumps(corners))
-    return corners
+    cv2.setMouseCallback(WINDOW, on_mouse)
+    try:
+        while len(pts) < len(names) and window_open():
+            image = frame.copy()
+            for i, (x, y) in enumerate(pts, start=1):
+                cv2.circle(image, (x, y), 7, (0, 240, 255), -1, cv2.LINE_AA)
+                cv2.putText(image, str(i), (x + 10, y - 6), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.68, (0, 240, 255), 2, cv2.LINE_AA)
+            hint = f"校正 {len(pts) + 1}/4　請點{names[len(pts)]}"
+            camera_rect, _, controls = show_frame(
+                image, chord, practice, hint, fullscreen, calibrating=True, camera_rows=camera_rows,
+                full_camera_view=full_camera_view,
+            )
+            full_view_button = controls.get("full_view")
+            key = read_key(20)
+            if key == "c":
+                return None
+            if key == EXIT_KEY:
+                cv2.destroyWindow(WINDOW)
+                return None
+    finally:
+        if window_open():
+            cv2.setMouseCallback(WINDOW, lambda *_: None)
+    if len(pts) != len(names):
+        return None
+    return dict(zip(CORNER_NAMES, pts))
+
+
+def mirror_corners(corners, width):
+    return {name: (width - 1 - x, y) for name, (x, y) in corners.items()}
+
+
+def draw_contact_pair(image, tip, contact, number):
+    raw = tuple(round(float(x)) for x in tip)
+    corrected = tuple(round(float(x)) for x in contact)
+    black = (0, 0, 0)
+    cv2.line(image, raw, corrected, WHITE, 1, cv2.LINE_AA)
+    cv2.circle(image, raw, 6, black, 3, cv2.LINE_AA)
+    cv2.circle(image, raw, 6, RAW_TIP_BLUE, 1, cv2.LINE_AA)
+    cv2.circle(image, corrected, 4, black, -1, cv2.LINE_AA)
+    cv2.circle(image, corrected, 2, ACCENT_BGR, -1, cv2.LINE_AA)
+    label = (raw[0] + 8, raw[1] - 5)
+    cv2.putText(image, str(number), label, cv2.FONT_HERSHEY_SIMPLEX, 0.46, black, 2, cv2.LINE_AA)
+    cv2.putText(image, str(number), label, cv2.FONT_HERSHEY_SIMPLEX, 0.46, WHITE, 1, cv2.LINE_AA)
 
 
 class FingerState:
@@ -107,117 +173,229 @@ def target_world(board: Fretboard, string: int, fret: int):
 
 
 def run(a):
-    corners = json.loads(CALIB.read_text()) if CALIB.exists() and not a.video else None
-    if a.corners:
-        c = [float(x) for x in a.corners.split(",")]
-        corners = {"nut_6": c[0:2], "nut_1": c[2:4], "far_6": c[4:6], "far_1": c[6:8]}
-    cap = cv2.VideoCapture(a.video if a.video else a.camera)
+    if not MODEL.is_file():
+        raise SystemExit(f"Missing hand tracking model: {MODEL}. Download it using demo/README.md.")
+    cap = cv2.VideoCapture(0)
+    camera_error = "Cannot read the default camera."
     if not cap.isOpened():
-        raise SystemExit("Cannot open camera/video. On macOS, allow camera access for your terminal app.")
+        cap.release()
+        raise SystemExit(camera_error)
     lm = make_video_landmarker()
-    chord, mirror = a.chord, False
+    practice = None if a.chord else Practice(a.mode, a.bpm, a.strum)
+    chord = a.chord or practice.step.chord
+    fullscreen = True
+    mirror = True
+    show_points = a.show_points
     states = {f: FingerState(a.window) for f in FINGERS}
-    board = Fretboard(corners, **GUITARS[a.guitar]) if corners else None
-    t0, n, lat, hits = time.perf_counter(), 0, [], {"frames": 0, "hand": 0, "all_ok": 0}
+    guitar = GUITARS[a.guitar]
+    tracker = None
+    calibration_hint = "按 C 校正琴頸，再開始練習"
+    lost_since = None
+    t0, lat, hits = time.perf_counter(), [], {"frames": 0, "board": 0, "hand": 0, "all_ok": 0}
+    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW, 1040, 704)
+    cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+    controls = {}
+    rendered_at = t0
+
+    def on_practice_mouse(event, x, y, *_):
+        if practice is None or event not in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_LBUTTONDBLCLK):
+            return
+        for name, delta in (("tempo_down", -BPM_STEP), ("tempo_up", BPM_STEP)):
+            if name in controls:
+                left, top, width, height = controls[name]
+                if left <= x < left + width and top <= y < top + height:
+                    practice.change_bpm(delta, rendered_at)
+                    return
+
+    cv2.setMouseCallback(WINDOW, on_practice_mouse)
 
     while True:
-        ok, frame = cap.read()
+        ok, camera_frame = cap.read()
         if not ok:
             break
-        if mirror:
-            frame = cv2.flip(frame, 1)
         now = time.perf_counter()
-        ts_ms = int((now - t0) * 1000) if not a.video else int(n * 1000 / (cap.get(cv2.CAP_PROP_FPS) or 30))
-        h, w = frame.shape[:2]
+        ts_ms = int((now - t0) * 1000)
+        h, w = camera_frame.shape[:2]
         tic = time.perf_counter()
         res = lm.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB,
-                                           data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)), ts_ms)
-        n += 1
+                                           data=cv2.cvtColor(camera_frame, cv2.COLOR_BGR2RGB)), ts_ms)
+        hand = None
+        if res.hand_landmarks:
+            hand = np.float32([(p.x * w, p.y * h) for p in res.hand_landmarks[0]])
+
+        board = tracker.update(camera_frame, hand) if tracker is not None else None
+
+        if board is not None:
+            hits["board"] += 1
+            lost_since = None
+        elif lost_since is None:
+            lost_since = now
+        if practice is not None:
+            if (lost_since is not None and now - lost_since >= 0.35
+                    and practice.running_since is not None):
+                practice.toggle_play(now)
+            # Wait for calibration before starting the manual rhythm and its metronome.
+            click = practice.tick(now) if tracker is not None else None
+            if click is not None and not a.mute:
+                Thread(target=play_click, args=(click,), daemon=True).start()
+            if chord != practice.step.chord:
+                chord = practice.step.chord
+                for state in states.values():
+                    state.reset()
+        frame = cv2.flip(camera_frame, 1) if mirror else camera_frame.copy()
+        view_hand = hand
+        if mirror:
+            if board is not None:
+                board = Fretboard(mirror_corners(board.corners, w), **guitar)
+            if hand is not None:
+                view_hand = hand.copy()
+                view_hand[:, 0] = w - 1 - view_hand[:, 0]
         hits["frames"] += 1
-        msg = ""
-        if board is not None and not a.headless:
+        targets = {}
+        markers = None
+        contacts = {}
+        if view_hand is not None and (board is not None or show_points):
+            contacts = {finger: contact_point(view_hand, finger, a.k) for finger in CHORDS[chord]}
+        if board is not None:
             board.draw(frame)  # grid first, finger markers on top
+        if show_points:
+            if contacts:
+                markers = frame.copy()
+                for finger, contact in contacts.items():
+                    tip_index, _ = FINGERS[finger]
+                    draw_contact_pair(markers, view_hand[tip_index], contact, FINGER_NUMBER[finger])
+        elif board is not None:
+            markers = frame.copy()
+            for finger, (string, fret) in CHORDS[chord].items():
+                point = board.to_image([target_world(board, string, fret)])[0]
+                targets[finger] = tuple(map(int, point))
+                cv2.circle(markers, targets[finger], TARGET_RADIUS, (0, 0, 0), -1, cv2.LINE_AA)
+                cv2.circle(markers, targets[finger], TARGET_RADIUS, WHITE, 1, cv2.LINE_AA)
+                x, y = targets[finger]
+                cv2.putText(markers, str(FINGER_NUMBER[finger]), (x - 4, y + 5),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.43, WHITE, 1, cv2.LINE_AA)
         if board is None:
-            msg = "press C to calibrate the fretboard"
-        elif not res.hand_landmarks:
-            msg = "no hand - keep palm and wrist in view"
+            if tracker is None:
+                msg = calibration_hint
+            elif tracker.out_of_view:
+                msg = "前 3 格有一部分出框，請把琴頸移回畫面"
+            elif tracker.lost_frames <= 5:
+                msg = "正在找回琴頸…"
+            else:
+                msg = "暫時找不到琴頸，請放慢移動或按 C 重校"
+        elif hand is None:
+            msg = "請讓按弦手的手掌和手腕入鏡"
+        if board is None or hand is None:
             for s in states.values():
                 s.reset()
         else:
             hits["hand"] += 1
-            lms = np.array([[p.x * w, p.y * h] for p in res.hand_landmarks[0]], dtype=np.float32)
             all_ok, first_err = True, None
             for finger, (want_s, want_f) in CHORDS[chord].items():
                 st = states[finger]
-                world = board.to_world([contact_point(lms, finger, a.k)])[0]
+                world = board.to_world([contacts[finger]])[0]
                 smooth = st.update(world, now)
                 loc = board.locate(board.to_image([smooth])[0])
                 correct = (loc["string"], loc["fret"]) == (want_s, want_f)
                 settled = st.still_since is not None and now - st.still_since >= a.dwell
                 all_ok &= correct
-                tgt = board.to_image([target_world(board, want_s, want_f)])[0]
-                p = board.to_image([smooth])[0]
-                if not a.headless:
-                    cv2.circle(frame, tuple(map(int, tgt)), 9, WHITE, 1, cv2.LINE_AA)  # ghost target
+                if markers is not None and not show_points:
+                    p = tuple(map(int, board.to_image([smooth])[0]))
                     if correct:
-                        cv2.circle(frame, tuple(map(int, p)), 8, GREEN, -1, cv2.LINE_AA)
+                        cv2.circle(markers, targets[finger], TARGET_RADIUS, ACCENT_BGR, 2, cv2.LINE_AA)
+                        cv2.circle(markers, p, 3, ACCENT_BGR, -1, cv2.LINE_AA)
                     elif settled:
-                        cv2.drawMarker(frame, tuple(map(int, p)), RED, cv2.MARKER_TILTED_CROSS, 18, 3, cv2.LINE_AA)
-                        cv2.line(frame, tuple(map(int, p)), tuple(map(int, tgt)), RED, 1, cv2.LINE_AA)
+                        cv2.drawMarker(markers, p, RED, cv2.MARKER_TILTED_CROSS, 12, 2, cv2.LINE_AA)
+                        cv2.arrowedLine(markers, p, targets[finger], RED, 1, cv2.LINE_AA, tipLength=0.22)
                     else:
-                        cv2.circle(frame, tuple(map(int, p)), 6, GREY, -1, cv2.LINE_AA)
+                        cv2.circle(markers, p, 4, GREY, -1, cv2.LINE_AA)
                 if not correct and settled and first_err is None:
-                    if loc["fret"] != want_f:
-                        first_err = f"{finger}: move to fret {want_f}"
-                    else:
-                        side = "up (toward 6th)" if want_s > loc["string"] else "down (toward 1st)"
-                        first_err = f"{finger}: one string {side}"
+                    first_err = f"{FINGER_NAMES[finger]}移到第 {want_s} 弦、第 {want_f} 格"
             hits["all_ok"] += all_ok
-            msg = "nice! chord correct" if all_ok else (first_err or "hold still...")
+            msg = "按弦位置正確，可以刷弦" if all_ok else (first_err or "保持指位，辨識中…")
+        if markers is not None:
+            cv2.addWeighted(frame, 1 - FINGER_MARK_OPACITY, markers, FINGER_MARK_OPACITY, 0, dst=frame)
         lat.append((time.perf_counter() - tic) * 1000)
 
-        if a.headless:
-            if a.frames and n >= a.frames:
-                break
-            continue
-        fps = n / (time.perf_counter() - t0)
-        cv2.rectangle(frame, (0, 0), (w, 40), (0, 0, 0), -1)
-        cv2.putText(frame, f"[{chord}] {msg}", (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.75, WHITE, 2, cv2.LINE_AA)
-        cv2.putText(frame, f"{fps:4.1f} fps  {np.mean(lat[-30:]):4.0f} ms", (w - 210, 28),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1, cv2.LINE_AA)
-        cv2.imshow("FretCoach", frame)
-        key = cv2.waitKey(1) & 0xFF
-        if key in (ord("q"), 27):
+        focus_bounds = None
+        if fullscreen and tracker is not None:
+            if tracker.lost_frames >= 3:
+                # Show the whole camera while the player brings the neck back into view.
+                focus_bounds = (0, h)
+            else:
+                focus_y = tracker.last_corners[:, 1]
+                if hand is not None:
+                    focus_y = np.concatenate((focus_y, hand[:, 1]))
+                focus_bounds = (float(focus_y.min()), float(focus_y.max()))
+        _, camera_rows, controls = show_frame(
+            frame, chord, practice, msg, fullscreen, focus_bounds=focus_bounds, show_points=show_points,
+        )
+        rendered_at = now
+        key = read_key(1)
+        if key == EXIT_KEY or not window_open():
             break
-        if key == ord("m"):
+        if key == "m":
             mirror = not mirror
-        if key == ord("c"):
-            c = calibrate(frame)
+        if key == "c":
+            if practice is not None and practice.running_since is not None:
+                practice.toggle_play(time.perf_counter())
+            calibration_frame = cv2.flip(camera_frame, 1) if mirror else camera_frame
+            c = calibrate(calibration_frame, chord, practice, fullscreen, camera_rows)
+            if not window_open():
+                break
+            cv2.setMouseCallback(WINDOW, on_practice_mouse)
+            if practice is not None and practice.mode == "manual" and not practice.complete:
+                practice.move(0)
             if c:
-                board = Fretboard(c, **GUITARS[a.guitar])
-        if key in CHORD_KEYS:
+                corners = mirror_corners(c, w) if mirror else c
+                try:
+                    tracker = FretboardTracker(camera_frame, corners, hand, guitar)
+                except ValueError as exc:
+                    tracker = None
+                    calibration_hint = f"校正未成功：{exc}"
+                for s in states.values():
+                    s.reset()
+        if practice is not None and key == " ":
+            if practice.mode == "manual":
+                if practice.complete:
+                    practice.reset()
+                else:
+                    practice.move(1)
+            elif board is not None:
+                practice.toggle_play(time.perf_counter())
+        elif practice is None and key in CHORD_KEYS:
             chord = CHORD_KEYS[key]
             for s in states.values():
                 s.reset()
 
     cap.release()
+    lm.close()
     cv2.destroyAllWindows()
+    if not hits["frames"]:
+        raise SystemExit(camera_error)
     lat = np.array(lat[5:] or lat)  # skip warm-up frames
-    stats = {"frames": hits["frames"], "hand_detected": hits["hand"], "chord_all_correct": hits["all_ok"],
+    stats = {"frames": hits["frames"], "board_tracked": hits["board"],
+             "hand_detected": hits["hand"], "chord_all_correct": hits["all_ok"],
              "latency_ms_mean": round(float(lat.mean()), 1), "latency_ms_p95": round(float(np.percentile(lat, 95)), 1)}
     print(json.dumps(stats))
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--camera", type=int, default=0)
-    ap.add_argument("--video")
     ap.add_argument("--guitar", choices=GUITARS, default="steel")
-    ap.add_argument("--chord", choices=list(CHORDS), default="Am")
-    ap.add_argument("--k", type=float, default=0.4, help="contact-point correction (see report E1)")
+    ap.add_argument("--chord", choices=list(CHORDS), help="open the single-chord test instead of the chorus")
+    ap.add_argument("--mode", choices=["manual", "slow"], default="manual")
+    ap.add_argument("--strum", choices=["beginner", "standard"], default="beginner",
+                    help="chorus strum pattern: one downstroke per beat (default) or down/up pattern")
+    ap.add_argument("--bpm", type=int, default=DEFAULT_BPM,
+                    help=f"initial practice tempo, {MIN_BPM}-{MAX_BPM} (default: {DEFAULT_BPM})")
+    ap.add_argument("--mute", action="store_true", help="keep the visual beat and mute the metronome")
+    ap.add_argument("--k", type=float, default=0.0, help="contact-point correction (default: 0, off)")
+    ap.add_argument("--show-points", action="store_true", help="compare raw fingertips and corrected contact points")
     ap.add_argument("--window", type=int, default=10, help="frames to average")
     ap.add_argument("--dwell", type=float, default=0.6, help="seconds a finger must be still before it is judged")
-    ap.add_argument("--corners", help="skip clicking: nut6x,nut6y,nut1x,nut1y,far6x,far6y,far1x,far1y")
-    ap.add_argument("--headless", action="store_true")
-    ap.add_argument("--frames", type=int, default=0)
-    run(ap.parse_args())
+    args = ap.parse_args()
+    if not MIN_BPM <= args.bpm <= MAX_BPM:
+        ap.error(f"--bpm must be between {MIN_BPM} and {MAX_BPM}")
+    run(args)

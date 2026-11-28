@@ -22,6 +22,8 @@ FINGERS = {
     "pinky": (20, 19),
 }
 
+FINGER_NAMES = {"index": "食指", "middle": "中指", "ring": "無名指", "pinky": "小指"}
+
 # Open-position beginner chords: finger -> (string, fret).
 CHORDS = {
     "C": {"index": (2, 1), "middle": (4, 2), "ring": (5, 3)},
@@ -32,6 +34,9 @@ CHORDS = {
     "Am": {"index": (2, 1), "middle": (4, 2), "ring": (3, 2)},
     "Em": {"middle": (5, 2), "ring": (4, 2)},
     "Dm": {"index": (1, 1), "middle": (3, 2), "ring": (2, 3)},
+    # Three-string F triad and open D7, both without a barre.
+    "F": {"index": (2, 1), "middle": (3, 2), "ring": (4, 3)},
+    "D7": {"index": (2, 1), "middle": (3, 2), "ring": (1, 2)},
 }
 
 
@@ -122,12 +127,24 @@ class Fretboard:
             a = self.to_image([[u, self.string_v(6, u) - 3], [u, self.string_v(1, u) + 3]])
             cv2.line(img, tuple(map(int, a[0])), tuple(map(int, a[1])), color, 2 if n == 0 else 1, cv2.LINE_AA)
             if n > 0:
-                cv2.putText(img, str(n), tuple(map(int, a[0] + [-4, -6])), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+                p = tuple(map(int, a[0] + [-4, -6]))
+                cv2.putText(img, str(n), p, cv2.FONT_HERSHEY_SIMPLEX, 0.63, (20, 20, 20), 3, cv2.LINE_AA)
+                cv2.putText(img, str(n), p, cv2.FONT_HERSHEY_SIMPLEX, 0.63, color, 1, cv2.LINE_AA)
         u_end = float(fret_distance(max_fret, self.scale_mm))
+        img_h, img_w = img.shape[:2]
+        string_color = (255, 255, 0)
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        (label_w, label_h), _ = cv2.getTextSize("6", font, 0.43, 1)
         for s in range(6, 0, -1):
             pts = self.to_image([[0, self.string_v(s, 0)], [u_end, self.string_v(s, u_end)]])
-            cv2.line(img, tuple(map(int, pts[0])), tuple(map(int, pts[1])), (255, 255, 0), 1, cv2.LINE_AA)
-            cv2.putText(img, f"s{s}", tuple(map(int, pts[0] + [6, 4])), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 0), 1, cv2.LINE_AA)
+            cv2.line(img, tuple(map(int, pts[0])), tuple(map(int, pts[1])), string_color, 1, cv2.LINE_AA)
+            # Put the number on the headstock side of the nut, away from the finger targets.
+            outward = pts[0] - pts[1]
+            x, y = pts[0] + 14 * outward / max(np.linalg.norm(outward), 1.0)
+            label_at = (max(1, min(img_w - label_w - 1, round(x - label_w / 2))),
+                        max(label_h, min(img_h - 2, round(y + label_h / 2))))
+            cv2.putText(img, str(s), label_at, font, 0.43, (20, 20, 20), 3, cv2.LINE_AA)
+            cv2.putText(img, str(s), label_at, font, 0.43, string_color, 1, cv2.LINE_AA)
 
 
 def contact_point(landmarks_px: np.ndarray, finger: str, k: float) -> np.ndarray:

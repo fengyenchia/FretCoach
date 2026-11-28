@@ -1,49 +1,110 @@
-# FretCoach demo
+# FretCoach webcam demo
 
-## 安裝（第一次）
+## Windows 安裝
 
-實驗都在 Python 3.11 跑過。用 uv 建立獨立環境，不會動到系統的 Python：
+- **需求**：64 位元 Windows、攝影機和 [uv](https://docs.astral.sh/uv/getting-started/installation/)。
+- **執行位置**：本頁的安裝、啟動和測試指令都從專案根目錄（包含 `demo` 資料夾的那一層）執行。
+- **第一次安裝**：在專案根目錄開啟 PowerShell，執行下列指令。
 
-```bash
-cd demo
-uv venv --python 3.11 .venv
-uv pip install --python .venv/bin/python -r requirements.txt
-mkdir -p models && curl -L -o models/hand_landmarker.task \
-  https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+```powershell
+if (-not (Test-Path .\demo\.venv\Scripts\python.exe)) {
+    uv venv --python 3.11 .\demo\.venv
+}
+uv pip install --python .\demo\.venv\Scripts\python.exe -r .\demo\requirements.txt
+New-Item -ItemType Directory -Force .\demo\models | Out-Null
+curl.exe --fail --location --output .\demo\models\hand_landmarker.task "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
 ```
 
-## 用 webcam 即時測試（拿自己的吉他）
+- **已有模型**：若 `demo\models\hand_landmarker.task` 已下載，可跳過最後兩行。
 
-```bash
-.venv/bin/python webcam_demo.py --guitar steel --chord Am      # 民謠吉他
-.venv/bin/python webcam_demo.py --guitar classical --chord C   # 古典吉他
-```
+## 命令列參數與用法
 
-1. 鏡頭放在你左前方約 40–60 cm、略高於琴頸，**畫面要拍到手掌和手腕**。
-2. 按 `c` 校正：畫面會定格，依序點四下：第 6 弦在琴枕處 → 第 1 弦在琴枕處 → 第 6 弦在第 5 格琴格 → 第 1 弦在第 5 格琴格。校正結果存在 `calib.json`，下次自動載入。
-3. 按 `1`–`8` 切換和弦（C G D A E Am Em Dm），`m` 鏡像，`q` 離開。
-4. 手指停穩 0.6 秒後才會判斷：綠點 = 對，紅色叉 = 錯（會連到白色空心圈的目標位置），灰點 = 還在移動。
+在專案根目錄開啟 PowerShell。省略參數時會用民謠吉他設定，進入副歌手動練習並顯示入門刷法。每次啟動後先按 `C` 校正。
 
-校正後吉他不能移動；移動了就再按一次 `c`。
+| 參數 | 預設值 | 用途與可用值 |
+| --- | --- | --- |
+| `--guitar` | `steel` | 選擇吉他類型。`steel` 是民謠吉他，`classical` 是古典吉他。 |
+| `--mode` | `manual` | 副歌練習模式。`manual` 循環目前和弦的刷弦提示，按空白鍵才換和弦。`slow` 依樂譜拍數自動換和弦。指定 `--chord` 時會進入單一和弦測試。 |
+| `--chord` | 未指定 | 指定單一和弦測試的起始和弦，可選 `C`、`G`、`D`、`A`、`E`、`Am`、`Em`、`Dm`、`F`、`D7`。 |
+| `--strum` | `beginner` | 副歌刷法提示。`beginner` 每個數字拍下刷一次，兩拍之間的 `&` 不碰弦。`standard` 顯示包含下刷、上刷和空拍的節奏。 |
+| `--bpm` | `60` BPM | 設定啟動時的速度，可用 `40`–`110` 的整數。兩種副歌模式都能在畫面上即時調速。 |
+| `--mute` | 未加，節拍聲開啟 | 關閉手動練習與慢速跟拍的節拍聲。拍格、刷法亮格和歌詞仍會更新。 |
+| `--k` | `0`（不補償） | 調整指尖位置補償。`0` 使用原始指尖，也可指定例如 `0.4` 來測試，會影響指位判定。 |
+| `--show-points` | 未加，不顯示測試點 | 用藍圈顯示原始指尖、橘點顯示補償後但尚未取多幀平均的位置，細線連起同一根手指。`--k 0` 時兩點重疊。只改顯示。 |
+| `--window` | `10` 幀 | 取最近指定幀數的指位估計平均，請用正整數。數值越大，標記越穩，換指反應越慢。 |
+| `--dwell` | `0.6` 秒 | 手指停穩達指定秒數且指位仍有誤，才顯示紅叉。數值越大，錯誤提示出現得越晚。 |
+| `-h` 或 `--help` | 未加 | 顯示命令列說明後離開。 |
 
-## 重現研究報告裡的實驗
+### 常用範例
 
-```bash
-.venv/bin/python annotate_image.py ../test_images/am.jpg \
-  --corners 790,167,790,347,27,213,39,454 --chord Am --k 0 0.4 --out ../results/am
-.venv/bin/python experiments.py          # E1、E2、E3，輸出 ../results/*.png 與 summary.json
-.venv/bin/python make_test_video.py ../test_images/am.jpg ../results/am_test_clip.mp4 90
-.venv/bin/python webcam_demo.py --video ../results/am_test_clip.mp4 --guitar classical --chord Am \
-  --corners 790,167,790,347,27,213,39,454 --headless
-```
+從專案根目錄開啟 PowerShell，複製表格中的一條完整指令執行。
 
-## 檔案
+| 想做什麼 | 怎麼換和弦 | 完整 PowerShell 指令 |
+| --- | --- | --- |
+| 入門下刷，慢慢練（預設） | 按空白鍵換 | `.\demo\.venv\Scripts\python.exe .\demo\webcam_demo.py` |
+| 入門下刷，跟著節拍彈副歌 | 自動換 | `.\demo\.venv\Scripts\python.exe .\demo\webcam_demo.py --mode slow` |
+| 正式上下刷，逐個和弦練 | 按空白鍵換 | `.\demo\.venv\Scripts\python.exe .\demo\webcam_demo.py --mode manual --strum standard` |
+| **正式上下刷，連續彈一遍副歌（60 BPM）** | **自動換** | `.\demo\.venv\Scripts\python.exe .\demo\webcam_demo.py --mode slow --strum standard --bpm 60` |
+| 用古典吉他靜音跟拍（60 BPM） | 自動換 | `.\demo\.venv\Scripts\python.exe .\demo\webcam_demo.py --guitar classical --mode slow --bpm 60 --mute` |
+| 單獨練 D | 用上排數字鍵選和弦 | `.\demo\.venv\Scripts\python.exe .\demo\webcam_demo.py --chord D` |
+| 比較 Am 原始指尖和補償點 | 從 Am 開始 | `.\demo\.venv\Scripts\python.exe .\demo\webcam_demo.py --chord Am --show-points --k 0.4` |
+| 試調 Am 的換指反應和錯誤提示 | 從 Am 開始 | `.\demo\.venv\Scripts\python.exe .\demo\webcam_demo.py --chord Am --window 6 --dwell 0.8` |
 
-| 檔案 | 內容 |
+啟動後先按 `C` 校正。自動跟拍按空白鍵開始。
+
+比較指尖補償時，可先用 `--k 0.4` 觀察偏移，再改成 `--k 0` 比較，每次啟動後都要校正。調整換指反應的範例使用最近 6 幀的平均，手指停穩 0.8 秒且仍按錯時才顯示紅叉。
+
+## 練習模式與按鍵
+
+| 練習模式 | 操作 |
 | --- | --- |
-| `fretcoach.py` | 核心：指板模型（homography + 十二平均律）、指尖→（弦, 格）、和弦比對 |
-| `webcam_demo.py` | 即時 demo：校正、多格平均、dwell、回饋畫面 |
-| `annotate_image.py` | 對單張照片跑完整流程並輸出疊圖 |
-| `experiments.py` | 可行性實驗 E1–E3 |
-| `probe_hands.py` | 測試 MediaPipe 能否在照片中找到手 |
-| `make_test_video.py` | 由照片產生模擬 webcam 的測試影片 |
+| 副歌手動練習 | 校正後，節拍聲和橘黃亮點會在目前和弦的拍格裡循環，每輪第一拍的音較高。刷完按空白鍵換和弦，並從新和弦的第一拍開始。 |
+| 副歌慢速跟拍 | 空白鍵開始、暫停或繼續。開頭先數四拍，之後每個和弦的拍數只走一遍，走完自動換和弦。 |
+| 單一和弦測試 | 上排 `1` C、`2` G、`3` Am、`4` Em、`5` F、`6` D。 |
+
+副歌完成後，按空白鍵重練。要換練習模式，按 `Esc` 離開，再用對應指令啟動。兩種副歌模式都用程式的節拍器，原曲音訊尚未整合。
+
+- **亮點怎麼看**：「亮就刷」旁的橘黃圓點閃亮時刷一下。亮點裡的 `↓` 是粗弦往細弦刷，`↑` 是往回刷。`·` 是不碰弦，圓點保持暗色。
+- **在畫面上調速**：預設 **60 BPM**，一拍一秒。手動練習和慢速跟拍都可以點右上角的 `−`／`+`，每次調整 **5 BPM**，範圍是 **40–110 BPM**。調速後會從目前的拍點繼續。
+- **練習順序**：先在手動模式跟著同一個和弦練幾輪，熟悉後再用慢速跟拍。慢速跟拍的預備拍、暫停和結束都不會出現刷弦亮點。
+
+## 攝影機、校正與顯示
+
+- **取景**：固定攝影機，吉他維持平常的演奏姿勢。鏡頭可放在左前方約 40–60 cm、略高於琴頸。在琴枕與第五格品絲周圍留空間。
+- **四點校正**：移開按弦手，按 `C` 在原視窗定格，再依序點下列交點。點完自動恢復即時畫面。
+  1. 第 6 弦（粗弦）與琴枕。
+  2. 第 1 弦（細弦）與琴枕。
+  3. 第 6 弦與第 5 格品絲。
+  4. 第 1 弦與第 5 格品絲。
+- **確認格線**：弦線和品絲應對齊實琴。每次啟動要校正一次。前 3 格仍清楚可見時，程式會追蹤琴頸移動。失去追蹤時，先把琴頸移回畫面，格線若未恢復再按 `C` 重校。慢速跟拍若已暫停，格線恢復後按空白鍵繼續。
+- **畫面**：鏡頭預設以鏡像顯示，作為全螢幕底圖。上方顯示和弦、刷法和快捷鍵。副歌畫面底部左側只顯示一條指位回饋，右側是刷弦標籤，中央顯示目前這句歌詞。按 `C` 會凍結當前構圖並在上方顯示校正步驟。若校正點被裁掉或遮住，可點右下方的「查看完整畫面」。
+
+| 共用按鍵 | 功能 |
+| --- | --- |
+| `C` | 校正或重校。校正中再按一次可取消。 |
+| `M` | 切換鏡像，指板標記會隨畫面翻轉。 |
+| `Esc` | 離開程式。校正中也可直接離開。 |
+
+## 怎麼看練習畫面
+
+| 畫面標記 | 意義 |
+| --- | --- |
+| 琴枕旁的 `6` 到 `1` | 吉他弦號。第 6 弦最粗，第 1 弦最細。 |
+| 右下角橘黃標籤 | 目前和弦要刷的弦。例如 F 提示刷第 4～2 弦，只刷第 4、3、2 弦。 |
+| 左下角指位回饋 | 一次顯示一條提示。看到「按弦位置正確，可以刷弦」後即可開始刷。完整的逐指弦格文字只在單一和弦測試顯示。 |
+| 編號白圈 | 建議的指位。1 食指、2 中指、3 無名指、4 小指。 |
+| 橘黃標記 | 指位正確。 |
+| 灰點 | 正在等待手指停穩。 |
+| 紅叉和箭頭 | 停穩約 0.6 秒後，指位仍有誤。箭頭指向目標位置。 |
+| `↓`、`↑`、`·` | 依序代表下刷、上刷和不碰弦。 |
+| 下方歌詞 | 只顯示目前這句，依副歌和弦順序更新。和弦看上方，歌詞未對齊原唱的逐字時間。 |
+
+| 練習模式 | 畫面提示 |
+| --- | --- |
+| 單一和弦 | 上方左側是指法圖，右側是數字鍵選單。下方列出各手指應按的弦與格。 |
+| 副歌手動 | 上方顯示目前與下一個和弦、刷法。拍格顯示目前和弦要維持幾拍。 |
+| 副歌慢速跟拍 | 拍格會隨節拍填滿，刷法跟著亮起，換和弦時重新計時。 |
+
+- **判定範圍**：程式依畫面中的指尖位置判斷。刷了哪條弦、節奏、按弦力道和音準需自行確認。
+- **副歌範圍**：採用 [〈小手拉大手〉](https://kanpu8.com/chords/xiao-shou-la-da-shou/) 的簡化和弦版，練習一遍共 17 小節。第 7 小節用 D。第 15 小節的 F、G 各兩拍，最後兩小節都是 C。
+- **簡化 F**：使用三指 `xx321x`，只刷第 4、3、2 弦。
