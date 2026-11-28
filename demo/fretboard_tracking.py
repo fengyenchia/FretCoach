@@ -3,12 +3,14 @@ import cv2
 import numpy as np
 
 from fretcoach import Fretboard, fret_distance
+from fretboard_alignment import CONFIRM_FRAMES, FretboardAlignment
 
 
 CORNER_NAMES = ("nut_6", "nut_1", "far_6", "far_1")
 MIN_MATCHES = 8
 FLOW_RECHECK_ERROR = 8.0
 LOCAL_RETRY_SHIFT = 12.0
+RECOVERY_CORNER_TOLERANCE = 6.0
 FINGERS = ((1, 2, 3, 4), (5, 6, 7, 8), (9, 10, 11, 12), (13, 14, 15, 16), (17, 18, 19, 20))
 
 
@@ -65,6 +67,8 @@ class FretboardTracker:
         """Rebuild the board geometry without moving the calibrated camera points."""
         self.guitar = guitar
         self.reference = Fretboard(dict(zip(CORNER_NAMES, self.corners)), **guitar)
+        self.alignment = FretboardAlignment(self.reference)
+        self.recovery_checks = []
         self.playing_area = self.board_region(3)
         # Nearby frets stay visible when the fretting hand covers the first few positions.
         self.feature_area = self.board_region(7, margin=1.5)
@@ -126,37 +130,15 @@ class FretboardTracker:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         occlusion = hand_occlusion(gray.shape, hand)
         self.out_of_view = False
-        pose = self.follow(gray, occlusion)
-        self.frames_since_match += 1
-        matched = None
-        partial = pose is not None and not pose[3]
-        check_partial = partial and (self.similarity_frames == 0 or self.frames_since_match >= 4)
-        if (pose is None or self.lost_frames or check_partial
-                or self.flow_error >= FLOW_RECHECK_ERROR or self.frames_since_match >= 12):
-            matched = self.match(gray, occlusion)
-            if matched is not None:
-                # The original calibration can correct drift in the rolling optical-flow tracks.
-                if (pose is None or (len(matched[1]) >= 2 * MIN_MATCHES and self.covers_board(matched[1]))
-                        or self.corner_shift(matched[0], pose[0]) < 9):
-                    pose = matched
-                else:
-                    pose = None
-            elif pose is not None and self.lost_frames and (
-                    self.flow_error >= FLOW_RECHECK_ERROR
-                    or self.corner_shift(pose[0], self.last_corners) > LOCAL_RETRY_SHIFT):
-                pose = None
-            self.frames_since_match = 0
-        if pose is None and matched is None and not self.out_of_view and not self.lost_frames:
-            # Wider flow can latch onto a neighboring fret. Only use it for small, clean moves.
-            pose = self.follow(gray, occlusion, win_size=(25, 25), levels=3)
-            if pose is None and not self.out_of_view and self.full_anchor[0] is not self.previous_gray:
-                pose = self.follow(gray, occlusion, win_size=(25, 25), levels=3, from_full=True)
-            if pose is not None and (self.flow_error >= FLOW_RECHECK_ERROR
-                                     or self.corner_shift(pose[0], self.last_corners) > LOCAL_RETRY_SHIFT):
-                pose = None
+        recovering = self.lost_frames > 0
+        pose = self.recover(gray, occlusion) if recovering else self.track_pose(gray, occlusion)
         if pose is None:
             self.lost_frames += 1
+            if not recovering:
+                self.alignment.reset()
+                self.recovery_checks.clear()
             return None
+
         self.last_corners, src, dst, full_pose = pose
         self.similarity_frames = 0 if full_pose else self.similarity_frames + 1
         wide_pose = full_pose and self.covers_board(src)
@@ -174,7 +156,77 @@ class FretboardTracker:
             self.full_anchor = gray, self.tracks, self.last_corners
         self.lost_frames = 0
         self.out_of_view = False
-        return Fretboard(dict(zip(CORNER_NAMES, self.last_corners)), **self.guitar)
+        board = Fretboard(dict(zip(CORNER_NAMES, self.last_corners)), **self.guitar)
+        # Keep optical flow and reference matches in the original tracking coordinates.
+        if recovering:
+            self.frames_since_match = 0
+            return self.alignment.correct(board)
+        return self.alignment.refine(gray, occlusion, board)
+
+    def track_pose(self, gray, occlusion):
+        pose = self.follow(gray, occlusion)
+        self.frames_since_match += 1
+        matched = None
+        partial = pose is not None and not pose[3]
+        check_partial = partial and (self.similarity_frames == 0 or self.frames_since_match >= 4)
+        if (pose is None or check_partial
+                or self.flow_error >= FLOW_RECHECK_ERROR or self.frames_since_match >= 12):
+            matched = self.match(gray, occlusion)
+            if matched is not None:
+                # The original calibration can correct drift in the rolling optical-flow tracks.
+                if (pose is None or (len(matched[1]) >= 2 * MIN_MATCHES and self.covers_board(matched[1]))
+                        or self.corner_shift(matched[0], pose[0]) < 9):
+                    pose = matched
+                else:
+                    pose = None
+            self.frames_since_match = 0
+        if pose is None and matched is None and not self.out_of_view:
+            # Wider flow can latch onto a neighboring fret. Only use it for small, clean moves.
+            pose = self.follow(gray, occlusion, win_size=(25, 25), levels=3)
+            if pose is None and not self.out_of_view and self.full_anchor[0] is not self.previous_gray:
+                pose = self.follow(gray, occlusion, win_size=(25, 25), levels=3, from_full=True)
+            if pose is not None and (self.flow_error >= FLOW_RECHECK_ERROR
+                                     or self.corner_shift(pose[0], self.last_corners) > LOCAL_RETRY_SHIFT):
+                pose = None
+        return pose
+
+    def recovery_poses(self, gray, occlusion):
+        # previous_gray and its points stay on the last accepted image until we recover.
+        for from_full in (False, True):
+            if from_full and self.full_anchor[0] is self.previous_gray:
+                break
+            pose = self.follow(gray, occlusion, win_size=(35, 35), levels=3, from_full=from_full)
+            if pose is not None and self.flow_error < FLOW_RECHECK_ERROR:
+                yield pose
+        pose = self.match(gray, occlusion)
+        if pose is not None:
+            yield pose
+
+    def recover(self, gray, occlusion):
+        for pose in self.recovery_poses(gray, occlusion):
+            corners = pose[0]
+            board = Fretboard(dict(zip(CORNER_NAMES, corners)), **self.guitar)
+            offsets = self.alignment.measure(gray, occlusion, board)
+            if None not in offsets:
+                break
+        else:
+            self.recovery_checks.clear()
+            return None
+
+        self.out_of_view = False
+        tolerance = self.alignment.along.tolerance, self.alignment.across.tolerance
+        if any(self.corner_shift(corners, prior_corners) > RECOVERY_CORNER_TOLERANCE
+               or np.any(np.abs(np.subtract(offsets, prior_offsets)) > tolerance)
+               for prior_corners, prior_offsets in self.recovery_checks):
+            self.recovery_checks.clear()
+        self.recovery_checks.append((corners, offsets))
+        if len(self.recovery_checks) < CONFIRM_FRAMES:
+            return None
+        du, dv = np.median([offsets for _, offsets in self.recovery_checks], axis=0)
+        self.alignment.along.confirm(float(du))
+        self.alignment.across.confirm(float(dv))
+        self.recovery_checks.clear()
+        return pose
 
     def follow(self, gray, occlusion, win_size=(15, 15), levels=1, from_full=False):
         anchor_gray, anchor_tracks, anchor_corners = self.full_anchor

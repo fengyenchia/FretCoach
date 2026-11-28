@@ -6,9 +6,9 @@ from math import floor
 from pathlib import Path
 
 
-MIN_BPM = 40
+MIN_BPM = 60
 MAX_BPM = 130
-DEFAULT_BPM = 60
+DEFAULT_BPM = 120
 # Suggested lyric cues for the practice score, one fragment per chord change.
 # These cues follow practice steps and do not represent recording timestamps.
 LYRIC_CUES = {

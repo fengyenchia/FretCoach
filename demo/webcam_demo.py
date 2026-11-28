@@ -319,10 +319,12 @@ def run(a):
                 msg = calibration_hint
             elif tracker.out_of_view:
                 msg = "前 3 格有一部分出框，請把琴頸移回畫面"
+            elif tracker.recovery_checks:
+                msg = "正在確認琴弦和品絲…"
             elif tracker.lost_frames <= 5:
                 msg = "正在找回琴頸…"
             else:
-                msg = "暫時找不到琴頸，請放慢移動或按 C 重校"
+                msg = "請讓琴頸入鏡並停穩，正在嘗試找回"
         elif hand is None:
             msg = "請讓按弦手的手掌和手腕入鏡"
         if board is None or hand is None:

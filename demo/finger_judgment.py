@@ -1,4 +1,4 @@
-"""Finger-position rules shared by the desktop app and browser."""
+"""Finger-position rules for webcam practice."""
 from bisect import bisect_left
 from collections import deque
 from functools import lru_cache
