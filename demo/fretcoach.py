@@ -1,4 +1,4 @@
-"""FretCoach core: fretboard geometry, fingertip -> (string, fret) mapping, chord checking.
+"""FretCoach core: fretboard geometry, drawing, and fingertip positions.
 
 Coordinate conventions
 ----------------------
@@ -154,32 +154,6 @@ class Fretboard:
         pts = np.asarray(pts, dtype=np.float32).reshape(-1, 1, 2)
         return cv2.perspectiveTransform(pts, self.H_inv).reshape(-1, 2)
 
-    def locate(self, pt_img) -> dict:
-        """Map one image point to string/fret, with margins in mm."""
-        u, v = self.to_world([pt_img])[0]
-        vs = np.array([self.string_v(s, u) for s in range(6, 0, -1)])  # strings 6..1
-        i = int(np.argmin(np.abs(vs - v)))
-        string = 6 - i
-        spacing = self.span(u) / 5.0
-        frets = fret_distance(np.arange(0, 13), self.scale_mm)
-        fret = int(np.searchsorted(frets, u))  # 0 = behind the nut, k = between wire k-1 and k
-        return {
-            "u_mm": float(u),
-            "v_mm": float(v),
-            "string": string,
-            "fret": fret,
-            "string_offset_mm": float(v - vs[i]),          # signed distance to the matched string
-            "string_margin_mm": float(spacing / 2 - abs(v - vs[i])),  # >0 = safely inside
-            "spacing_mm": float(spacing),
-        }
-
-    def mm_per_px(self, pt_img) -> float:
-        """Local scale: how many mm one image pixel covers near this point (across the strings)."""
-        p = np.float32(pt_img)
-        w0, w1 = self.to_world([p, p + np.float32([0, 1])])
-        w2 = self.to_world([p + np.float32([1, 0])])[0]
-        return float((np.linalg.norm(w1 - w0) + np.linalg.norm(w2 - w0)) / 2)
-
     # ---- drawing -------------------------------------------------------
     def draw(self, img, max_fret: int | None = None, color=(0, 200, 255)):
         max_fret = max_fret or self.far_fret
@@ -212,22 +186,3 @@ def contact_point(landmarks_px: np.ndarray, finger: str, k: float) -> np.ndarray
     tip, dip = FINGERS[finger]
     t, d = landmarks_px[tip], landmarks_px[dip]
     return t + k * (t - d)
-
-
-def check_chord(board: Fretboard, landmarks_px: np.ndarray, chord: str, k: float = 0.0) -> list[dict]:
-    """Compare each required finger with the chord template."""
-    out = []
-    for finger, (want_s, want_f) in CHORDS[chord].items():
-        p = contact_point(landmarks_px, finger, k)
-        loc = board.locate(p)
-        if loc["string"] == want_s and loc["fret"] == want_f:
-            status, hint = "ok", ""
-        elif loc["fret"] != want_f:
-            status, hint = "wrong_fret", f"move to fret {want_f}"
-        else:
-            status = "wrong_string"
-            # string numbers grow toward the 6th string
-            hint = f"move toward string {want_s} ({'bass' if want_s > loc['string'] else 'treble'} side)"
-        out.append({"finger": finger, "want": (want_s, want_f), "got": (loc["string"], loc["fret"]),
-                    "status": status, "hint": hint, "point": p, **loc})
-    return out

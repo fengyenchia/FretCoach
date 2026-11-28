@@ -2,6 +2,7 @@
   "schema_version": 1,
   "title": "小手拉大手",
   "artist": "梁靜茹",
+  "original_bpm": 130,
   "key": "C",
   "capo_fret": 0,
   "time_signature": [4, 4],

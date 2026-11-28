@@ -5,6 +5,3 @@ __pycache__/
 
 # MediaPipe model: download with the command in demo/README.md
 demo/models/
-
-# per-user calibration
-demo/calib.json

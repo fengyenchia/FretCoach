@@ -7,6 +7,8 @@ from fretcoach import Fretboard, fret_distance
 
 CORNER_NAMES = ("nut_6", "nut_1", "far_6", "far_1")
 MIN_MATCHES = 8
+FLOW_RECHECK_ERROR = 8.0
+LOCAL_RETRY_SHIFT = 12.0
 FINGERS = ((1, 2, 3, 4), (5, 6, 7, 8), (9, 10, 11, 12), (13, 14, 15, 16), (17, 18, 19, 20))
 
 
@@ -48,6 +50,7 @@ class FretboardTracker:
         self.lost_frames = 0
         self.out_of_view = False
         self.similarity_frames = 0
+        self.flow_error = 0.0
         self.previous_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         occlusion = hand_occlusion(self.previous_gray.shape, hand)
         seed = self.flow_points(self.previous_gray, occlusion, self.feature_area)
@@ -55,7 +58,7 @@ class FretboardTracker:
             raise ValueError("指板特徵太少，請移開按弦手、讓品絲清楚入鏡後再校正")
         self.points, self.descriptors = self.features(self.previous_gray, occlusion, initial=True)
         self.tracks = seed, seed
-        self.full_anchor = self.previous_gray, self.tracks
+        self.full_anchor = self.previous_gray, self.tracks, self.corners
         self.frames_since_match = 0
 
     def set_guitar(self, guitar):
@@ -108,28 +111,56 @@ class FretboardTracker:
         along, across = np.ptp(self.reference.to_world(points), axis=0)
         return along >= 60 and across >= self.reference.span_nut_mm * 0.35
 
+    def covers_board(self, points):
+        world = self.reference.to_world(points)
+        near, far = world[:, 0].min(), world[:, 0].max()
+        length = float(fret_distance(self.reference.far_fret, self.reference.scale_mm))
+        return (near <= length * 0.55 and far >= length * 0.75 and far - near >= length * 0.65
+                and np.ptp(world[:, 1]) >= self.reference.span_nut_mm * 0.50)
+
+    @staticmethod
+    def corner_shift(a, b):
+        return np.max(np.linalg.norm(a - b, axis=1))
+
     def update(self, frame, hand):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         occlusion = hand_occlusion(gray.shape, hand)
         self.out_of_view = False
         pose = self.follow(gray, occlusion)
-        if pose is None and not self.out_of_view:
-            pose = self.follow(gray, occlusion, win_size=(25, 25), levels=3)
         self.frames_since_match += 1
-        if pose is None or self.frames_since_match >= 12:
+        matched = None
+        partial = pose is not None and not pose[3]
+        check_partial = partial and (self.similarity_frames == 0 or self.frames_since_match >= 4)
+        if (pose is None or self.lost_frames or check_partial
+                or self.flow_error >= FLOW_RECHECK_ERROR or self.frames_since_match >= 12):
             matched = self.match(gray, occlusion)
-            if matched is not None and (pose is None or np.max(np.linalg.norm(matched[0] - pose[0], axis=1)) < 9):
-                pose = matched
+            if matched is not None:
+                # The original calibration can correct drift in the rolling optical-flow tracks.
+                if (pose is None or (len(matched[1]) >= 2 * MIN_MATCHES and self.covers_board(matched[1]))
+                        or self.corner_shift(matched[0], pose[0]) < 9):
+                    pose = matched
+                else:
+                    pose = None
+            elif pose is not None and self.lost_frames and (
+                    self.flow_error >= FLOW_RECHECK_ERROR
+                    or self.corner_shift(pose[0], self.last_corners) > LOCAL_RETRY_SHIFT):
+                pose = None
             self.frames_since_match = 0
-        if pose is None and self.full_anchor[0] is not self.previous_gray:
-            # A hand may have hidden every point from the wider, reliable pose.
-            pose = self.follow(gray, occlusion, win_size=(25, 25), levels=3, from_full=True)
+        if pose is None and matched is None and not self.out_of_view and not self.lost_frames:
+            # Wider flow can latch onto a neighboring fret. Only use it for small, clean moves.
+            pose = self.follow(gray, occlusion, win_size=(25, 25), levels=3)
+            if pose is None and not self.out_of_view and self.full_anchor[0] is not self.previous_gray:
+                pose = self.follow(gray, occlusion, win_size=(25, 25), levels=3, from_full=True)
+            if pose is not None and (self.flow_error >= FLOW_RECHECK_ERROR
+                                     or self.corner_shift(pose[0], self.last_corners) > LOCAL_RETRY_SHIFT):
+                pose = None
         if pose is None:
             self.lost_frames += 1
             return None
         self.last_corners, src, dst, full_pose = pose
         self.similarity_frames = 0 if full_pose else self.similarity_frames + 1
-        if full_pose and len(src) < 32:
+        wide_pose = full_pose and self.covers_board(src)
+        if wide_pose and len(src) < 64:
             # Keep the original board coordinates for new, currently visible features.
             transform = cv2.getPerspectiveTransform(self.corners, self.last_corners)
             polygon = cv2.perspectiveTransform(self.feature_area[None], transform)[0]
@@ -139,14 +170,15 @@ class FretboardTracker:
                 dst = seed
         self.tracks = src, dst
         self.previous_gray = gray
-        if full_pose:
-            self.full_anchor = gray, self.tracks
+        if wide_pose:
+            self.full_anchor = gray, self.tracks, self.last_corners
         self.lost_frames = 0
         self.out_of_view = False
         return Fretboard(dict(zip(CORNER_NAMES, self.last_corners)), **self.guitar)
 
     def follow(self, gray, occlusion, win_size=(15, 15), levels=1, from_full=False):
-        previous_gray, tracks = self.full_anchor if from_full else (self.previous_gray, self.tracks)
+        anchor_gray, anchor_tracks, anchor_corners = self.full_anchor
+        previous_gray, tracks = (anchor_gray, anchor_tracks) if from_full else (self.previous_gray, self.tracks)
         if previous_gray.shape != gray.shape:
             return None
         src, old = tracks
@@ -156,7 +188,9 @@ class FretboardTracker:
             expected = int(np.count_nonzero(occlusion[y, x] == 0))
         dst, found, error = cv2.calcOpticalFlowPyrLK(previous_gray, gray, old, None,
                                                      winSize=win_size, maxLevel=levels)
-        good = found.ravel().astype(bool) & (error.ravel() < 22)
+        error = error.ravel()
+        good = found.ravel().astype(bool) & (error < 22)
+        error = error[good]
         src, old, dst = src[good], old[good], dst[good]
         if len(src) < 6:
             return None
@@ -168,27 +202,43 @@ class FretboardTracker:
         if occlusion is not None:
             x, y = dst[good].astype(int).T
             good[good] = occlusion[y, x] == 0
+        if np.count_nonzero(good) < 6:
+            return None
+        self.flow_error = float(np.median(error[good]))
         src, old, dst = src[good], old[good], dst[good]
-        pose = self.fit_pose(src, dst, gray.shape)
+        pose = self.fit_pose(src, dst, gray.shape) if self.covers_board(src) else None
         # A sudden collapse can be optical flow locking onto a neighboring fret.
         # Require another match before trusting a pose supported by so few old points.
         if pose is not None and len(pose[1]) < expected * 0.26:
             return None
-        if pose is not None or from_full or self.out_of_view or len(src) < 6 or self.similarity_frames >= 12:
+        if pose is not None or self.out_of_view or self.similarity_frames >= 12:
             return pose
-        # A narrow group of points cannot constrain a new perspective transform.
-        # Continue the last reliable shape briefly if it moves as one rigid patch.
-        matrix, inliers = cv2.estimateAffinePartial2D(old, dst, ransacReprojThreshold=1.5)
-        if matrix is None:
+        return self.follow_partial(src, dst, anchor_corners, gray.shape)
+
+    def follow_partial(self, src, dst, anchor_corners, shape):
+        # Keep shape changes relative to the last well-supported pose, even over many frames.
+        anchor_transform = cv2.getPerspectiveTransform(self.corners, anchor_corners)
+        anchor_points = cv2.perspectiveTransform(src[None], anchor_transform)[0]
+        matrix, inliers = cv2.estimateAffinePartial2D(anchor_points, dst, ransacReprojThreshold=2.5)
+        if matrix is None or inliers is None:
             return None
         inliers = inliers.ravel().astype(bool)
-        if (inliers.sum() < 6 or inliers.mean() < 0.8
-                or np.ptp(self.reference.to_world(src[inliers])[:, 0]) < 32
-                or not 0.85 <= np.linalg.norm(matrix[:, 0]) <= 1.18):
+        if inliers.sum() < 6:
             return None
-        previous = cv2.getPerspectiveTransform(self.corners, self.last_corners)
-        transform = np.vstack((matrix, [0, 0, 1])) @ previous
-        corners = self.checked_corners(transform, gray.shape)
+        center = np.mean(anchor_points[inliers], axis=0)
+        deformation = matrix[:, :2] - np.eye(2)
+        change = np.max(np.linalg.norm((anchor_corners - center) @ deformation.T, axis=1))
+        linear = np.eye(2) + deformation * min(1.0, 6.0 / max(change, 0.01))
+        motion = dst - anchor_points @ linear.T
+        shift = np.median(motion[inliers], axis=0)
+        inliers = np.linalg.norm(motion - shift, axis=1) < 2.5
+        if (inliers.sum() < 6 or inliers.mean() < 0.8
+                or np.ptp(self.reference.to_world(src[inliers])[:, 0]) < 32):
+            return None
+        transform = np.eye(3)
+        transform[:2, :2] = linear
+        transform[:2, 2] = np.median(motion[inliers], axis=0)
+        corners = self.checked_corners(transform @ anchor_transform, shape)
         return (corners, src[inliers], dst[inliers], False) if corners is not None else None
 
     def match(self, gray, occlusion):
@@ -217,14 +267,46 @@ class FretboardTracker:
     def fit_pose(self, src, dst, shape):
         if len(src) < MIN_MATCHES:
             return None
-        matrix, inliers = cv2.findHomography(src, dst, cv2.RANSAC, 2.5)
-        if matrix is None:
+        similarity, inliers = cv2.estimateAffinePartial2D(src, dst, ransacReprojThreshold=2.5)
+        best = self.checked_fit(similarity, inliers, src, dst, shape, minimum=0.65)
+        best_error = self.fit_error(similarity, src, dst) if best is not None else np.inf
+        if best_error < 0.16:
+            return best
+        # A cluster on one part of the neck cannot constrain perspective over all five frets.
+        if self.covers_board(src):
+            affine, inliers = cv2.estimateAffine2D(src, dst, ransacReprojThreshold=2.5)
+            pose = self.checked_fit(affine, inliers, src, dst, shape, minimum=0.65, wide=True)
+            if pose is not None:
+                # Extra degrees of freedom must improve the fit beyond typical feature noise.
+                error = self.fit_error(affine, src, dst) + 0.20
+                if error < best_error:
+                    best, best_error = pose, error
+            matrix, inliers = cv2.findHomography(src, dst, cv2.RANSAC, 2.5)
+            pose = self.checked_fit(matrix, inliers, src, dst, shape, minimum=0.55, wide=True)
+            if pose is not None and self.fit_error(matrix, src, dst) + 0.40 < best_error:
+                return pose
+        return best
+
+    @staticmethod
+    def fit_error(matrix, src, dst):
+        projected = (cv2.transform(src[None], matrix) if matrix.shape == (2, 3)
+                     else cv2.perspectiveTransform(src[None], matrix))[0]
+        squared = np.sum((projected - dst) ** 2, axis=1)
+        return float(np.mean(np.minimum(squared, 2.5 ** 2)))
+
+    def checked_fit(self, matrix, inliers, src, dst, shape, *, minimum, wide=False):
+        if matrix is None or inliers is None:
             return None
         inliers = inliers.ravel().astype(bool)
-        if inliers.sum() < MIN_MATCHES or inliers.mean() < 0.55 or not self.well_spread(src[inliers]):
+        if inliers.sum() < MIN_MATCHES or inliers.mean() < minimum:
             return None
+        source, target = src[inliers], dst[inliers]
+        if not (self.covers_board(source) if wide else self.well_spread(source)):
+            return None
+        if matrix.shape == (2, 3):
+            matrix = np.vstack((matrix, [0, 0, 1]))
         corners = self.checked_corners(matrix, shape)
-        return (corners, src[inliers], dst[inliers], True) if corners is not None else None
+        return (corners, source, target, True) if corners is not None else None
 
     def checked_corners(self, matrix, shape):
         projected = cv2.perspectiveTransform(self.corners[None], matrix)[0]

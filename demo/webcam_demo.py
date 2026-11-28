@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from collections import deque
 from pathlib import Path
 from threading import Thread
 
@@ -12,7 +11,9 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
+from button_cursor import ButtonCursor, button_at
 from chorus import DEFAULT_BPM, MAX_BPM, MIN_BPM, PRACTICE_PRESETS, Practice
+from finger_judgment import DEFAULT_DWELL, DEFAULT_WINDOW, WRONG_FRAMES_FOR_HINT, FingerState
 from fretcoach import CHORDS, FINGERS, FINGER_NAMES, Fretboard, contact_point, draw_number, fret_distance
 from fretboard_tracking import CORNER_NAMES, FretboardTracker
 from practice_view import ACCENT_BGR, CHORD_SHORTCUTS, FINGER_NUMBER, SCOPE_LABELS, draw_strum_strings, render
@@ -63,18 +64,27 @@ def read_key(delay):
 
 def show_frame(frame, chord, practice, feedback, fullscreen, calibrating=False, *,
                focus_bounds=None, camera_rows=None, full_camera_view=False, show_points=False,
-               menu_open=False, selected_preset=None):
+               menu_open=False, selected_preset=None, cursor=None):
     _, _, w, h = cv2.getWindowImageRect(WINDOW)
     image, camera_rect, rows, controls = render(
         frame, chord, practice, feedback, (w, h), fullscreen, calibrating,
         focus_bounds=focus_bounds, camera_rows=camera_rows, full_camera_view=full_camera_view, show_points=show_points,
         menu_open=menu_open, selected_preset=selected_preset,
     )
+    if menu_open:
+        controls = {name: rect for name, rect in controls.items() if name == "mode_menu" or name in PRACTICE_PRESETS}
+    elif practice is not None:
+        if practice.bpm <= MIN_BPM:
+            controls.pop("tempo_down", None)
+        if practice.bpm >= MAX_BPM:
+            controls.pop("tempo_up", None)
     cv2.imshow(WINDOW, image)
+    if cursor is not None:
+        cursor.update(controls)
     return camera_rect, rows, controls
 
 
-def calibrate(frame, chord, practice, fullscreen, camera_rows) -> dict | None:
+def calibrate(frame, chord, practice, fullscreen, camera_rows, cursor=None) -> dict | None:
     pts = []
     names = ("第 6 弦和琴枕的交點", "第 1 弦和琴枕的交點",
              "第 6 弦和第 5 格品絲的交點", "第 1 弦和第 5 格品絲的交點")
@@ -106,12 +116,12 @@ def calibrate(frame, chord, practice, fullscreen, camera_rows) -> dict | None:
         while len(pts) < len(names) and window_open():
             image = frame.copy()
             for i, (x, y) in enumerate(pts, start=1):
-                cv2.circle(image, (x, y), 7, (0, 240, 255), -1, cv2.LINE_AA)
-                draw_number(image, i, (x + 18, y - 14), 0.68, (0, 240, 255), visible_rows=camera_rows)
+                cv2.circle(image, (x, y), 7, ACCENT_BGR, -1, cv2.LINE_AA)
+                draw_number(image, i, (x + 18, y - 14), 0.68, ACCENT_BGR, bold=False, visible_rows=camera_rows)
             hint = f"校正 {len(pts) + 1}/4　請點{names[len(pts)]}"
             camera_rect, _, controls = show_frame(
                 image, chord, practice, hint, fullscreen, calibrating=True, camera_rows=camera_rows,
-                full_camera_view=full_camera_view,
+                full_camera_view=full_camera_view, cursor=cursor,
             )
             full_view_button = controls.get("full_view")
             key = read_key(20)
@@ -144,26 +154,6 @@ def draw_contact_pair(image, tip, contact, number):
     draw_number(image, number, (raw[0] + 14, raw[1] - 10), 0.46, WHITE)
 
 
-class FingerState:
-    """Per-finger smoothing + dwell timer."""
-
-    def __init__(self, window: int):
-        self.buf = deque(maxlen=window)
-        self.still_since = None
-
-    def update(self, world_pt, now, move_tol_mm=3.0):
-        if self.buf and np.linalg.norm(world_pt - np.mean(self.buf, axis=0)) > move_tol_mm:
-            self.still_since = now  # moved: restart the dwell timer
-        elif self.still_since is None:
-            self.still_since = now
-        self.buf.append(world_pt)
-        return np.mean(self.buf, axis=0)
-
-    def reset(self):
-        self.buf.clear()
-        self.still_since = None
-
-
 def target_world(board: Fretboard, string: int, fret: int):
     """Where the finger should land: just behind the fret wire (70% of the way into the cell)."""
     lo, hi = fret_distance(fret - 1, board.scale_mm), fret_distance(fret, board.scale_mm)
@@ -174,9 +164,15 @@ def target_world(board: Fretboard, string: int, fret: int):
 def active_preset(practice, chord, guitar, mute):
     if practice is None:
         return "single_d" if chord == PRACTICE_PRESETS["single_d"].chord else None
-    settings = practice.mode, practice.strum, practice.bpm, guitar, mute
-    return next((name for name, preset in PRACTICE_PRESETS.items()
-                 if (preset.mode, preset.strum, preset.bpm, preset.guitar, preset.mute) == settings), None)
+    fallback = None
+    for name, preset in PRACTICE_PRESETS.items():
+        if (preset.mode, preset.strum) != (practice.mode, practice.strum):
+            continue
+        if (preset.guitar, preset.mute) == (guitar, mute):
+            return name
+        if fallback is None:
+            fallback = name
+    return fallback
 
 
 def run(a):
@@ -194,7 +190,7 @@ def run(a):
     fullscreen = True
     mirror = True
     show_points = a.show_points
-    states = {f: FingerState(a.window) for f in FINGERS}
+    states = {f: FingerState(a.window, a.dwell) for f in FINGERS}
     guitar_name = a.guitar
     guitar = GUITARS[guitar_name]
     mute = a.mute
@@ -206,6 +202,7 @@ def run(a):
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW, 1040, 704)
     cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+    cursor = ButtonCursor(WINDOW) if cv2.currentUIFramework() == "WIN32" else None
     controls = {}
     rendered_at = t0
 
@@ -234,8 +231,7 @@ def run(a):
         nonlocal menu_open
         if event not in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_LBUTTONDBLCLK):
             return
-        hit = next((name for name, (left, top, width, height) in controls.items()
-                    if left <= x < left + width and top <= y < top + height), None)
+        hit = button_at(controls, x, y)
         if menu_open:
             if event == cv2.EVENT_LBUTTONDOWN:
                 menu_open = False
@@ -300,7 +296,7 @@ def run(a):
         if view_hand is not None and (board is not None or show_points):
             contacts = {finger: contact_point(view_hand, finger, a.k) for finger in CHORDS[chord]}
         if board is not None:
-            board.draw(frame)  # grid first, finger markers on top
+            board.draw(frame, color=ACCENT_BGR)  # grid first, finger markers on top
         if board is not None and not show_points:
             sweep = practice.strum_sweep if practice is not None else None
             draw_strum_strings(frame, board, chord, sweep=sweep)
@@ -334,29 +330,30 @@ def run(a):
                 s.reset()
         else:
             hits["hand"] += 1
-            all_ok, first_err = True, None
+            all_ok, feedback_ok, first_err = True, True, None
             for finger, (want_s, want_f) in CHORDS[chord].items():
                 st = states[finger]
-                world = board.to_world([contacts[finger]])[0]
-                smooth = st.update(world, now)
-                loc = board.locate(board.to_image([smooth])[0])
-                correct = (loc["string"], loc["fret"]) == (want_s, want_f)
-                settled = st.still_since is not None and now - st.still_since >= a.dwell
-                all_ok &= correct
+                u, v = board.to_world([contacts[finger]])[0]
+                smooth_u, smooth_v, detected_correct, correct, show_error = st.observe(
+                    float(u), float(v), want_s, want_f, now,
+                    board.scale_mm, board.span_nut_mm, board.span_per_fret_mm,
+                )
+                all_ok &= detected_correct
+                feedback_ok &= correct
                 if markers is not None and not show_points:
-                    p = tuple(map(int, board.to_image([smooth])[0]))
+                    p = tuple(map(int, board.to_image([(smooth_u, smooth_v)])[0]))
                     if correct:
                         cv2.circle(markers, targets[finger], TARGET_RADIUS, ACCENT_BGR, 2, cv2.LINE_AA)
                         cv2.circle(markers, p, 3, ACCENT_BGR, -1, cv2.LINE_AA)
-                    elif settled:
+                    elif show_error:
                         cv2.drawMarker(markers, p, RED, cv2.MARKER_TILTED_CROSS, 12, 2, cv2.LINE_AA)
                         cv2.arrowedLine(markers, p, targets[finger], RED, 1, cv2.LINE_AA, tipLength=0.22)
                     else:
                         cv2.circle(markers, p, 4, GREY, -1, cv2.LINE_AA)
-                if not correct and settled and first_err is None:
+                if show_error and first_err is None:
                     first_err = f"{FINGER_NAMES[finger]}移到第 {want_s} 弦、第 {want_f} 格"
             hits["all_ok"] += all_ok
-            msg = "按弦位置正確，可以刷弦" if all_ok else (first_err or "保持指位，辨識中…")
+            msg = "按弦位置正確，可以刷弦" if feedback_ok else (first_err or "保持指位，辨識中…")
         if markers is not None:
             cv2.addWeighted(frame, 1 - FINGER_MARK_OPACITY, markers, FINGER_MARK_OPACITY, 0, dst=frame)
         lat.append((time.perf_counter() - tic) * 1000)
@@ -373,8 +370,8 @@ def run(a):
                 focus_bounds = (float(focus_y.min()), float(focus_y.max()))
         _, camera_rows, controls = show_frame(
             frame, chord, practice, msg, fullscreen, focus_bounds=focus_bounds, show_points=show_points,
-            menu_open=menu_open,
-            selected_preset=active_preset(practice, chord, guitar_name, mute) if menu_open else None,
+            menu_open=menu_open, cursor=cursor,
+            selected_preset=active_preset(practice, chord, guitar_name, mute),
         )
         rendered_at = now
         key = read_key(1)
@@ -384,10 +381,12 @@ def run(a):
             mirror = not mirror
         if key == "c":
             menu_open = False
+            for state in states.values():
+                state.reset()
             if practice is not None and practice.running_since is not None:
                 practice.toggle_play(time.perf_counter())
             calibration_frame = cv2.flip(camera_frame, 1) if mirror else camera_frame
-            c = calibrate(calibration_frame, chord, practice, fullscreen, camera_rows)
+            c = calibrate(calibration_frame, chord, practice, fullscreen, camera_rows, cursor)
             if not window_open():
                 break
             cv2.setMouseCallback(WINDOW, on_practice_mouse)
@@ -400,8 +399,6 @@ def run(a):
                 except ValueError as exc:
                     tracker = None
                     calibration_hint = f"校正未成功：{exc}"
-                for s in states.values():
-                    s.reset()
         if practice is not None and key == " ":
             if practice.mode == "manual":
                 if practice.complete:
@@ -417,6 +414,8 @@ def run(a):
 
     cap.release()
     lm.close()
+    if cursor is not None:
+        cursor.close()
     cv2.destroyAllWindows()
     if not hits["frames"]:
         raise SystemExit(camera_error)
@@ -439,9 +438,12 @@ if __name__ == "__main__":
     ap.add_argument("--mute", action="store_true", help="keep the visual beat and mute the metronome")
     ap.add_argument("--k", type=float, default=0.0, help="contact-point correction (default: 0, off)")
     ap.add_argument("--show-points", action="store_true", help="compare raw fingertips and corrected contact points")
-    ap.add_argument("--window", type=int, default=10, help="frames to average")
-    ap.add_argument("--dwell", type=float, default=0.6, help="seconds a finger must be still before it is judged")
+    ap.add_argument("--window", type=int, default=DEFAULT_WINDOW, help="frames to average")
+    ap.add_argument("--dwell", type=float, default=DEFAULT_DWELL,
+                    help=f"seconds of stillness required alongside {WRONG_FRAMES_FOR_HINT} consecutive wrong frames")
     args = ap.parse_args()
     if not MIN_BPM <= args.bpm <= MAX_BPM:
         ap.error(f"--bpm must be between {MIN_BPM} and {MAX_BPM}")
+    if args.window < 1:
+        ap.error("--window must be a positive integer")
     run(args)

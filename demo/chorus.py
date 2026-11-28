@@ -93,6 +93,7 @@ def build_arrangement(sections, section_order):
 SCORE_PATH = Path(__file__).with_name("scores") / "xiao-shou-la-da-shou.json"
 _score = json.loads(SCORE_PATH.read_text(encoding="utf-8"))
 TITLE = _score["title"]
+ORIGINAL_BPM = _score.get("original_bpm")
 ARRANGEMENTS = {
     scope: build_arrangement(_score["sections"], order)
     for scope, order in _score["arrangements"].items()

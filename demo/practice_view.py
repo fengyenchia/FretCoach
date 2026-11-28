@@ -6,13 +6,14 @@ import cv2
 import numpy as np
 from PIL import Image, ImageColor, ImageDraw
 
-from chorus import MAX_BPM, MIN_BPM, PRACTICE_PRESETS, TITLE
+from chorus import MAX_BPM, MIN_BPM, ORIGINAL_BPM, PRACTICE_PRESETS, TITLE
 from fretcoach import CHORDS, FINGER_NAMES, draw_number, fret_distance
 from typography import font
 
 
 WIDTH = 960
 HEADER_HEIGHT = 220
+CALIBRATION_HEIGHT = 58
 VIDEO_HEIGHT = 456
 FOOTER_HEIGHT = 112
 FULLSCREEN_LAYOUT_HEIGHT = 1100
@@ -81,8 +82,42 @@ def draw_strum_strings(frame, board, chord, *, sweep=None):
             cv2.line(frame, a, b, color, 2, cv2.LINE_AA)
 
 
+class PanelDraw:
+    """Draw a panel in window pixels using its existing layout coordinates."""
+
+    def __init__(self, layout_size, pixel_size):
+        self.image = Image.new("RGBA", pixel_size)
+        self.draw = ImageDraw.Draw(self.image)
+        self.scale_x = pixel_size[0] / layout_size[0]
+        self.scale_y = pixel_size[1] / layout_size[1]
+
+    def _coords(self, coords):
+        return tuple(round(coord * (self.scale_y if index % 2 else self.scale_x))
+                     for index, coord in enumerate(coords))
+
+    def _length(self, value):
+        return max(1, round(value * self.scale_y))
+
+    def text(self, coords, value, *, size, fill, anchor, stroke_width=0):
+        self.draw.text(self._coords(coords), value, font=font(self._length(size)), fill=fill, anchor=anchor,
+                       stroke_width=self._length(stroke_width) if stroke_width else 0)
+
+    def rounded_rectangle(self, coords, *, radius, width=1, **style):
+        self.draw.rounded_rectangle(self._coords(coords), radius=self._length(radius),
+                                    width=self._length(width), **style)
+
+    def ellipse(self, coords, **style):
+        self.draw.ellipse(self._coords(coords), **style)
+
+    def line(self, coords, *, width, fill):
+        self.draw.line(self._coords(coords), width=self._length(width), fill=fill)
+
+    def bgra(self):
+        return cv2.cvtColor(np.asarray(self.image), cv2.COLOR_RGBA2BGRA)
+
+
 def text(draw, x, y, value, size=23, color=INK, anchor="lm", *, bold=True):
-    draw.text((x, y), value, font=font(size), fill=color, anchor=anchor,
+    draw.text((x, y), value, size=size, fill=color, anchor=anchor,
               stroke_width=TEXT_STROKE if bold else 0)
 
 
@@ -142,7 +177,8 @@ def chord_shortcuts(draw, start, end, chord):
 
 
 def mode_button(panel_width):
-    return panel_width - PANEL_PADDING - 112, 8, 112, 46
+    width = min(322, 260 + (panel_width - WIDTH) // 2)
+    return panel_width - PANEL_PADDING - width, 8, width, 46
 
 
 def tempo_buttons(panel_width):
@@ -150,21 +186,21 @@ def tempo_buttons(panel_width):
     return (right - 220, 8, 50, 46), (right - 50, 8, 50, 46)
 
 
-def draw_mode_button(draw, panel_width, expanded):
+def draw_mode_button(draw, panel_width, label, expanded):
     x, y, w, h = mode_button(panel_width)
     draw.rounded_rectangle((x, y, x + w - 1, y + h - 1), radius=8, fill=CARD,
                            outline=ACCENT if expanded else SOFT)
-    text(draw, x + 18, y + h // 2, "模式", size=25, bold=False)
-    cx, cy = x + w - 26, y + h // 2
+    cx, cy = x + w - 22, y + h // 2
+    available = w - 52
+    text(draw, x + 14, cy, label, size=fit_font_size(label, 24, available, bold=False), bold=False)
     offset = -4 if expanded else 4
-    draw.line(((cx - 7, cy - offset), (cx, cy + offset), (cx + 7, cy - offset)), fill=INK, width=2)
+    draw.line((cx - 7, cy - offset, cx, cy + offset, cx + 7, cy - offset), fill=INK, width=2)
 
 
 @lru_cache(maxsize=len(PRACTICE_PRESETS) + 1)
-def mode_menu(selected):
-    height = 2 * MENU_PADDING + MENU_ROW_HEIGHT * len(PRACTICE_PRESETS)
-    panel = Image.new("RGBA", (MENU_WIDTH, height))
-    draw = ImageDraw.Draw(panel)
+def mode_menu(selected, layout_size, pixel_size):
+    _, height = layout_size
+    draw = PanelDraw(layout_size, pixel_size)
     draw.rounded_rectangle((0, 0, MENU_WIDTH - 1, height - 1), radius=12,
                            fill=(25, 24, 23, 248), outline=(115, 101, 85))
     for index, (name, preset) in enumerate(PRACTICE_PRESETS.items()):
@@ -175,7 +211,7 @@ def mode_menu(selected):
                                    radius=7, fill=ACCENT)
         text(draw, MENU_PADDING + 18, top + MENU_ROW_HEIGHT // 2, preset.label, size=25,
              color=DARK if active else INK, bold=False)
-    return cv2.cvtColor(np.asarray(panel), cv2.COLOR_RGBA2BGRA)
+    return draw.bgra()
 
 
 def draw_tempo(draw, panel_width, bpm):
@@ -183,8 +219,13 @@ def draw_tempo(draw, panel_width, bpm):
     center = (minus[0] + plus[0] + plus[2]) // 2
     label = f"{bpm} BPM"
     label_space = plus[0] - (minus[0] + minus[2]) - 6
-    text(draw, center, 31, label, size=fit_font_size(label, 27, label_space, bold=False),
+    text(draw, center, 22 if ORIGINAL_BPM is not None else 31, label,
+         size=fit_font_size(label, 26, label_space, bold=False),
          anchor="mm", bold=False)
+    if ORIGINAL_BPM is not None:
+        reference = f"原曲 {ORIGINAL_BPM} BPM"
+        text(draw, center, 44, reference, size=fit_font_size(reference, 16, label_space, bold=False),
+             color=ACCENT, anchor="mm", bold=False)
     for rect, is_plus, available in ((minus, False, bpm > MIN_BPM), (plus, True, bpm < MAX_BPM)):
         x, y, w, h = rect
         draw.rounded_rectangle((x, y, x + w - 1, y + h - 1), radius=8, fill=CARD,
@@ -197,11 +238,13 @@ def draw_tempo(draw, panel_width, bpm):
 
 
 def scope_buttons(panel_width):
-    left = panel_width // 2 - 112
+    tab_width, stride = 92, 100
+    tempo_left = tempo_buttons(panel_width)[0][0]
+    left = min(panel_width // 2 - 112, tempo_left - 12 - stride - tab_width)
     _, control_top, _, control_height = mode_button(panel_width)
     tab_height = 34
     top = control_top + (control_height - tab_height) // 2
-    return {scope: (left + i * 100, top, 92, tab_height) for i, scope in enumerate(SCOPE_LABELS)}
+    return {scope: (left + i * stride, top, tab_width, tab_height) for i, scope in enumerate(SCOPE_LABELS)}
 
 
 def draw_scopes(draw, panel_width, selected):
@@ -214,26 +257,24 @@ def draw_scopes(draw, panel_width, selected):
 
 
 @lru_cache(maxsize=64)
-def header(panel_width, chord, upcoming, bar, split_beat, half_beat, mode, mode_label, status,
+def header(panel_width, pixel_size, chord, upcoming, bar, split_beat, half_beat, mode, mode_label, status,
            rhythm=(), flash=None, bpm=None, scope=None, bar_count=0, menu_open=False):
-    panel = Image.new("RGBA", (panel_width, HEADER_HEIGHT))
-    draw = ImageDraw.Draw(panel)
-    draw_mode_button(draw, panel_width, menu_open)
+    draw = PanelDraw((panel_width, HEADER_HEIGHT), pixel_size)
+    draw_mode_button(draw, panel_width, mode_label, menu_open)
     _, control_top, _, control_height = mode_button(panel_width)
     title_y = control_top + control_height // 2
     title = "FretCoach" if mode == "single" else TITLE
-    text(draw, PANEL_PADDING, title_y, title, size=34)
-    mode_x = PANEL_PADDING + text_width(title, 34) + 24
-    mode_size = 23
-    text(draw, mode_x, title_y, mode_label, size=mode_size, bold=False)
     if status:
         status_size = 20
-        status_x = mode_x + text_width(mode_label, mode_size, bold=False) + 16
+        status_x = PANEL_PADDING + text_width(title, 34) + 20
+        status_y = title_y
         scope_left = scope_buttons(panel_width)["chorus"][0]
-        if status_x + text_width(status, status_size, bold=False) + 12 <= scope_left:
-            text(draw, status_x, title_y, status, size=status_size, bold=False)
-        else:
-            text(draw, mode_x, title_y + 20, status, size=status_size, bold=False)
+        if status_x + text_width(status, status_size, bold=False) + 12 > scope_left:
+            status_x = PANEL_PADDING
+            status_y += 20
+            title_y -= 12
+        text(draw, status_x, status_y, status, size=status_size, color=SOFT, bold=False)
+    text(draw, PANEL_PADDING, title_y, title, size=34)
     right = panel_width - PANEL_PADDING
     gap = 12
     body = right - PANEL_PADDING - 2 * gap
@@ -251,7 +292,7 @@ def header(panel_width, chord, upcoming, bar, split_beat, half_beat, mode, mode_
                     rhythm, flash)
         text(draw, PANEL_PADDING, 204, "換和弦進度" if mode == "slow" else "循環拍數",
              size=22, bold=False)
-    return cv2.cvtColor(np.asarray(panel), cv2.COLOR_RGBA2BGRA)
+    return draw.bgra()
 
 
 def draw_rhythm(draw, left, right, bar, bar_count, split_beat, half_beat, rhythm, flash):
@@ -275,7 +316,7 @@ def draw_rhythm(draw, left, right, bar, bar_count, split_beat, half_beat, rhythm
              size=21, color=ACCENT if selected else INK, anchor="mm", bold=False)
 
 
-def draw_chord_progress(screen, practice):
+def draw_chord_progress(screen, panel_width, practice):
     step = practice.step
     elapsed = practice.chord_elapsed_beats
     active = practice.half_beat is not None
@@ -284,43 +325,50 @@ def draw_chord_progress(screen, practice):
     fill = (*ACCENT_BGR, 255)
     normal = (*ImageColor.getrgb(INK)[::-1], 255)
     left, gap = PANEL_PADDING + 118, 6
-    width = screen.shape[1] - left - PANEL_PADDING
+    width = panel_width - left - PANEL_PADDING
+    scale_x, scale_y = screen.shape[1] / panel_width, screen.shape[0] / HEADER_HEIGHT
+    y0, y1 = round(192 * scale_y), round(216 * scale_y)
+    if y1 <= y0:
+        return
     for beat in range(step.beats):
         x0 = left + beat * (width + gap) // step.beats
         x1 = left + (beat + 1) * (width + gap) // step.beats - gap
+        start, end = round(x0 * scale_x), round(x1 * scale_x)
+        if end <= start:
+            continue
         current = active and beat == floor(elapsed)
-        cv2.rectangle(screen, (x0, 192), (x1 - 1, 215), pulse if current else track, -1)
+        cv2.rectangle(screen, (start, y0), (end - 1, y1 - 1), pulse if current else track, -1)
         pixels = round((x1 - x0) * max(0.0, min(1.0, elapsed - beat)))
-        if pixels:
-            cv2.rectangle(screen, (x0, 192), (x0 + pixels - 1, 215), fill, -1)
+        fill_end = round((x0 + pixels) * scale_x)
+        if fill_end > start:
+            cv2.rectangle(screen, (start, y0), (fill_end - 1, y1 - 1), fill, -1)
         center = (x0 + x1) // 2
         color = (*DARK[::-1], 255) if x0 + pixels >= center else (fill if current else normal)
-        draw_number(screen, step.beat + beat + 1, (center, 204), 0.69, color, bold=False, outline=False)
+        draw_number(screen, step.beat + beat + 1, (round(center * scale_x), round(204 * scale_y)),
+                    0.69 * scale_y, color, bold=False, outline=False)
 
 
 @lru_cache(maxsize=16)
-def shortcut_overlay(shortcuts):
-    width, height = max(560, text_width(shortcuts, 21, bold=False) + 48), 60
-    panel = Image.new("RGBA", (width, height))
-    draw = ImageDraw.Draw(panel)
+def shortcut_overlay(shortcuts, layout_size, pixel_size):
+    width, height = layout_size
+    draw = PanelDraw(layout_size, pixel_size)
     size = fit_font_size(shortcuts, 24, width - 48, bold=False)
     x, y = width // 2, height // 2
-    draw.text((x + 1, y + 2), shortcuts, font=font(size), fill=(0, 0, 0, 145), anchor="mm")
+    draw.text((x + 1, y + 2), shortcuts, size=size, fill=(0, 0, 0, 145), anchor="mm")
     text(draw, x, y, shortcuts, size=size, anchor="mm", bold=False)
-    return cv2.cvtColor(np.asarray(panel), cv2.COLOR_RGBA2BGRA)
+    return draw.bgra()
 
 
 @lru_cache(maxsize=16)
-def calibration_header(panel_width, instruction):
-    panel = Image.new("RGBA", (panel_width, 58))
-    draw = ImageDraw.Draw(panel)
+def calibration_header(panel_width, pixel_size, instruction):
+    draw = PanelDraw((panel_width, CALIBRATION_HEIGHT), pixel_size)
     right = panel_width - PANEL_PADDING
     shortcut_size = 23
     available = right - PANEL_PADDING - text_width(CALIBRATION_SHORTCUTS, shortcut_size, bold=False) - 24
     text(draw, PANEL_PADDING, 29, instruction, size=fit_font_size(instruction, 30, available, bold=False),
          color=ACCENT, bold=False)
     text(draw, right, 29, CALIBRATION_SHORTCUTS, size=shortcut_size, anchor="rm", bold=False)
-    return cv2.cvtColor(np.asarray(panel), cv2.COLOR_RGBA2BGRA)
+    return draw.bgra()
 
 
 def centered_lines(draw, x, y, lines, size, color=INK, anchor="lm", *, bold=True):
@@ -331,9 +379,8 @@ def centered_lines(draw, x, y, lines, size, color=INK, anchor="lm", *, bold=True
 
 
 @lru_cache(maxsize=128)
-def footer(panel_width, lyric, feedback, full_view_button, show_points, finger_guide):
-    panel = Image.new("RGBA", (panel_width, FOOTER_HEIGHT))
-    draw = ImageDraw.Draw(panel)
+def footer(panel_width, pixel_size, lyric, feedback, full_view_button, show_points, finger_guide):
+    draw = PanelDraw((panel_width, FOOTER_HEIGHT), pixel_size)
     center_x, row_center_y = panel_width // 2, FOOTER_HEIGHT // 2
     column_gap = 24
     center_lines = (lyric,) if lyric else ()
@@ -374,7 +421,7 @@ def footer(panel_width, lyric, feedback, full_view_button, show_points, finger_g
         x, y, w, h = full_view_button
         draw.rounded_rectangle((x, y, x + w - 1, y + h - 1), radius=8, fill=CARD, outline=SOFT)
         text(draw, x + w // 2, y + h // 2, "查看完整畫面", size=25, anchor="mm", bold=False)
-    return cv2.cvtColor(np.asarray(panel), cv2.COLOR_RGBA2BGRA)
+    return draw.bgra()
 
 
 def render(frame, chord, practice, feedback, window_size, fullscreen, calibrating=False, *,
@@ -388,6 +435,12 @@ def render(frame, chord, practice, feedback, window_size, fullscreen, calibratin
     layout_height = FULLSCREEN_LAYOUT_HEIGHT if fullscreen else windowed_height
     scale = min(width / WIDTH, height / layout_height)
     panel_width = max(WIDTH, min(1600, int(width * 0.94 / scale)))
+
+    def panel_pixels(layout_width, layout_height):
+        return max(1, round(layout_width * scale)), max(1, round(layout_height * scale))
+
+    top_layout_height = CALIBRATION_HEIGHT if calibrating else HEADER_HEIGHT
+    top_pixels = panel_pixels(panel_width, top_layout_height)
     overlay = fullscreen and not full_camera_view
     full_view_button = None
     if calibrating and overlay:
@@ -398,12 +451,13 @@ def render(frame, chord, practice, feedback, window_size, fullscreen, calibratin
     shortcuts = COMMON_SHORTCUTS
     status = ""
     if calibrating:
-        top = calibration_header(panel_width, feedback)
+        top = calibration_header(panel_width, top_pixels, feedback)
         feedback = ""
     elif practice is None:
         finger_guide = tuple(f"{FINGER_NAMES[finger]} {string}弦{fret}格"
                              for finger, (string, fret) in CHORDS[chord].items())
-        top = header(panel_width, chord, None, None, None, None, "single", "單一和弦", "", menu_open=menu_open)
+        top = header(panel_width, top_pixels, chord, None, None, None, None, "single",
+                     f"單獨練 {chord}", "", menu_open=menu_open)
     else:
         current = practice.step
         following = practice.upcoming
@@ -422,23 +476,24 @@ def render(frame, chord, practice, feedback, window_size, fullscreen, calibratin
             else:
                 status = "跟拍中"
         shortcuts = f"空白鍵 {space_action}　{COMMON_SHORTCUTS}"
-        title = "手動練習" if practice.mode == "manual" else "慢速跟拍"
-        top = header(panel_width, chord, following.chord if following else None, current.bar,
+        preset = PRACTICE_PRESETS.get(selected_preset)
+        mode_label = preset.label if preset else ("手動練習" if practice.mode == "manual" else "慢速跟拍")
+        top = header(panel_width, top_pixels, chord, following.chord if following else None, current.bar,
                      current.beat if current.beats == 2 else None,
-                     practice.half_beat, practice.mode, title, status,
+                     practice.half_beat, practice.mode, mode_label, status,
                      practice.rhythm, practice.strum_flash, practice.bpm,
                      practice.scope, practice.bar_count, menu_open=menu_open)
         lyric = practice.current_lyric
         if not lyric and practice.scope == "full_song":
             lyric = current.section_label
         top = top.copy()
-        draw_chord_progress(top, practice)
+        draw_chord_progress(top, panel_width, practice)
 
-    bottom = footer(panel_width, lyric, feedback, full_view_button,
+    bottom = footer(panel_width, panel_pixels(panel_width, FOOTER_HEIGHT), lyric, feedback, full_view_button,
                     show_points and not calibrating, finger_guide)
     top_pad = round(HEADER_TOP_PADDING * scale)
-    top_h = top_pad + max(1, round(top.shape[0] * scale))
-    bottom_h = max(1, round(bottom.shape[0] * scale))
+    top_h = top_pad + top.shape[0]
+    bottom_h = bottom.shape[0]
     screen = np.zeros((height, width, 3), dtype=np.uint8)
     camera_top = 0 if overlay else top_h
     camera_area = screen if overlay else screen[top_h:-bottom_h]
@@ -462,8 +517,9 @@ def render(frame, chord, practice, feedback, window_size, fullscreen, calibratin
         button = map_control(mode_button(panel_width), (panel_width, HEADER_HEIGHT), header_placement)
         controls["mode_menu"] = button
         bx, by, bw, bh = button
-        shortcut_panel = shortcut_overlay(shortcuts)
-        shortcut_h, shortcut_w = (max(1, round(dim * scale)) for dim in shortcut_panel.shape[:2])
+        shortcut_layout = max(560, text_width(shortcuts, 24, bold=False) + 48), 60
+        shortcut_w, shortcut_h = panel_pixels(*shortcut_layout)
+        shortcut_panel = shortcut_overlay(shortcuts, shortcut_layout, (shortcut_w, shortcut_h))
         shortcut_top = top_h + round(16 * scale)
         shortcut_right = bx + bw
         place_image(shortcut_panel,
@@ -474,8 +530,9 @@ def render(frame, chord, practice, feedback, window_size, fullscreen, calibratin
             for name, rect in buttons.items():
                 controls[name] = map_control(rect, (panel_width, HEADER_HEIGHT), header_placement)
         if menu_open:
-            menu = mode_menu(selected_preset)
-            menu_h, menu_w = (max(1, round(dim * scale)) for dim in menu.shape[:2])
+            menu_layout = MENU_WIDTH, 2 * MENU_PADDING + MENU_ROW_HEIGHT * len(PRACTICE_PRESETS)
+            menu_w, menu_h = panel_pixels(*menu_layout)
+            menu = mode_menu(selected_preset, menu_layout, (menu_w, menu_h))
             left = bx + bw - menu_w
             top_y = by + bh + max(1, round(10 * scale))
             mx, my, mw, mh = place_image(menu, screen[top_y:top_y + menu_h, left:left + menu_w])
@@ -483,7 +540,7 @@ def render(frame, chord, practice, feedback, window_size, fullscreen, calibratin
             for index, name in enumerate(PRACTICE_PRESETS):
                 row = (MENU_PADDING, MENU_PADDING + index * MENU_ROW_HEIGHT,
                        MENU_WIDTH - 2 * MENU_PADDING, MENU_ROW_HEIGHT)
-                controls[name] = map_control(row, (MENU_WIDTH, menu.shape[0]), placement)
+                controls[name] = map_control(row, menu_layout, placement)
     return screen, (x, y + camera_top, camera_w, camera_h), camera_rows, controls
 
 
@@ -531,7 +588,7 @@ def place_image(image, destination):
     scaled_w, scaled_h = max(1, round(w * scale)), max(1, round(h * scale))
     x, y = (width - scaled_w) // 2, (height - scaled_h) // 2
     region = destination[y:y + scaled_h, x:x + scaled_w]
-    resized = cv2.resize(image, (scaled_w, scaled_h))
+    resized = image if (w, h) == (scaled_w, scaled_h) else cv2.resize(image, (scaled_w, scaled_h))
     if resized.shape[2] == 4:
         alpha = resized[:, :, 3].astype(np.float32) / 255
         cv2.blendLinear(resized[:, :, :3], region, alpha, 1 - alpha, dst=region)
