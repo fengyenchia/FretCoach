@@ -23,7 +23,7 @@ class LineSamples:
         self.shape = points.shape[:-1]
         self.points = points.reshape(-1, 2)
 
-    def measure(self, gray, occlusion, board):
+    def measure(self, gray, occlusion, board, *, max_spacing_error=0.0, weak_anchors=False):
         image_points = board.to_image(self.points).reshape(-1, self.shape[-1], 2)
         x, y = (np.ascontiguousarray(image_points[..., axis]) for axis in (0, 1))
         height, width = gray.shape
@@ -49,12 +49,14 @@ class LineSamples:
         found = {}
         for line, score in enumerate(scores):
             peak = int(score.argmax())
-            if peak in (0, len(self.offsets) - 1) or score[peak] < max(2.8, np.median(score) + 1.3):
+            weak = weak_anchors and line in self.anchors
+            minimum, prominence = (1.6, 0.9) if weak else (2.8, 1.3)
+            if peak in (0, len(self.offsets) - 1) or score[peak] < max(minimum, np.median(score) + prominence):
                 continue
             ridge = bright if bright_score[line, peak] >= dark_score[line, peak] else dark
             strength = ridge[line, peak]
-            support = valid[line, peak] & (strength >= 4)
-            if support.sum() < max(4, counts[line, peak] * 0.30):
+            support = valid[line, peak] & (strength >= (2.5 if weak else 4))
+            if support.sum() < max(4, counts[line, peak] * (0.22 if weak else 0.30)):
                 continue
             found[line] = self.offsets[peak]
         if not found:
@@ -65,8 +67,25 @@ class LineSamples:
         inliers = {line for line, accepted in zip(found, group) if accepted}
         if (len(inliers) < self.minimum_lines or len(inliers) * 2 <= len(observed)
                 or not self.anchors.issubset(inliers)):
-            return None
+            return self.measure_with_spacing_error(found, max_spacing_error) if max_spacing_error else None
         return float(np.median(observed[group]))
+
+    def measure_with_spacing_error(self, found, max_spacing_error):
+        # A small width error can shift the bass and treble strings in opposite directions.
+        # Keep both outside strings as anchors so we do not relabel adjacent strings.
+        if len(found) < self.minimum_lines or not self.anchors.issubset(found):
+            return None
+        first, last = min(self.anchors), max(self.anchors)
+        spacing_error = (found[last] - found[first]) / (last - first)
+        if abs(spacing_error) > max_spacing_error:
+            return None
+        midpoint = (first + last) / 2
+        center_offset = (found[first] + found[last]) / 2
+        centered = np.array([offset - spacing_error * (line - midpoint) for line, offset in found.items()])
+        inliers = centered[np.abs(centered - center_offset) <= self.agreement]
+        if len(inliers) < self.minimum_lines or len(inliers) * 2 <= len(found):
+            return None
+        return float(np.median(inliers))
 
 
 class ConfirmedOffset:
@@ -110,6 +129,7 @@ class FretboardAlignment:
         limit = board.span_nut_mm / 5 * 0.44
         self.strings = LineSamples(np.stack((string_u, string_v), axis=-1), np.linspace(-limit, limit, 19),
                                    axis=1, flank=1.25, minimum_lines=3, agreement=0.50, anchors=(0, 5))
+        self.recovery_spacing_error = board.span_nut_mm / 5 * 0.075
         self.along = ConfirmedOffset(tolerance=1.0, deadband=0.5)
         self.across = ConfirmedOffset(tolerance=0.65, deadband=0.30)
 
@@ -117,8 +137,11 @@ class FretboardAlignment:
         self.along.reset()
         self.across.reset()
 
-    def measure(self, gray, occlusion, board):
-        return self.frets.measure(gray, occlusion, board), self.strings.measure(gray, occlusion, board)
+    def measure(self, gray, occlusion, board, *, recovering=False, visible_nut=False):
+        du = self.frets.measure(gray, occlusion, board)
+        spacing_error = self.recovery_spacing_error if recovering else 0.0
+        dv = self.strings.measure(gray, occlusion, board, max_spacing_error=spacing_error, weak_anchors=visible_nut)
+        return du, dv
 
     def refine(self, gray, occlusion, board):
         du, dv = self.measure(gray, occlusion, board)

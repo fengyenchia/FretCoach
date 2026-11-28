@@ -1,9 +1,12 @@
 """Keep the four-point calibration attached to visible fretboard features."""
+from dataclasses import replace
+
 import cv2
 import numpy as np
 
 from fretcoach import Fretboard, fret_distance
 from fretboard_alignment import CONFIRM_FRAMES, FretboardAlignment
+from fretboard_search import MIN_NUT_CONTRAST, find_fretboard
 
 
 CORNER_NAMES = ("nut_6", "nut_1", "far_6", "far_1")
@@ -35,7 +38,7 @@ def hand_occlusion(shape, hand):
 
 
 class FretboardTracker:
-    def __init__(self, frame, corners, hand, guitar):
+    def __init__(self, frame, corners, hand, guitar, geometry_worker=None):
         self.corners = np.float32([corners[name] for name in CORNER_NAMES])
         polygon = contour(self.corners)
         self.area = cv2.contourArea(polygon, oriented=True)
@@ -45,6 +48,9 @@ class FretboardTracker:
             raise ValueError("四個點沒有圍出指板，請照順序重點琴枕和第五格")
 
         self.edge_lengths = np.linalg.norm(polygon - np.roll(polygon, 1, axis=0), axis=1)
+        self.geometry_worker = geometry_worker
+        self.geometry_work = None
+        self.geometry_candidate = None
         self.set_guitar(guitar)
         self.sift = cv2.SIFT_create(nfeatures=900, contrastThreshold=0.02)
         self.matcher = cv2.BFMatcher(cv2.NORM_L2)
@@ -69,6 +75,7 @@ class FretboardTracker:
         self.reference = Fretboard(dict(zip(CORNER_NAMES, self.corners)), **guitar)
         self.alignment = FretboardAlignment(self.reference)
         self.recovery_checks = []
+        self.reset_geometry_search()
         self.playing_area = self.board_region(3)
         # Nearby frets stay visible when the fretting hand covers the first few positions.
         self.feature_area = self.board_region(7, margin=1.5)
@@ -203,15 +210,21 @@ class FretboardTracker:
             yield pose
 
     def recover(self, gray, occlusion):
-        for pose in self.recovery_poses(gray, occlusion):
+        geometry = self.recover_geometry(gray, occlusion)
+        if geometry is not None:
+            pose, offsets = geometry
             corners = pose[0]
-            board = Fretboard(dict(zip(CORNER_NAMES, corners)), **self.guitar)
-            offsets = self.alignment.measure(gray, occlusion, board)
-            if None not in offsets:
-                break
         else:
-            self.recovery_checks.clear()
-            return None
+            for pose in self.recovery_poses(gray, occlusion):
+                corners = pose[0]
+                board = Fretboard(dict(zip(CORNER_NAMES, corners)), **self.guitar)
+                offsets = self.alignment.measure(gray, occlusion, board, recovering=True)
+                if None not in offsets:
+                    break
+            else:
+                self.recovery_checks.clear()
+                self.start_geometry_search(gray, occlusion)
+                return None
 
         self.out_of_view = False
         tolerance = self.alignment.along.tolerance, self.alignment.across.tolerance
@@ -221,12 +234,59 @@ class FretboardTracker:
             self.recovery_checks.clear()
         self.recovery_checks.append((corners, offsets))
         if len(self.recovery_checks) < CONFIRM_FRAMES:
+            if geometry is None and self.lost_frames >= CONFIRM_FRAMES:
+                self.start_geometry_search(gray, occlusion)
             return None
         du, dv = np.median([offsets for _, offsets in self.recovery_checks], axis=0)
         self.alignment.along.confirm(float(du))
         self.alignment.across.confirm(float(dv))
         self.recovery_checks.clear()
+        self.reset_geometry_search()
         return pose
+
+    def reset_geometry_search(self):
+        if self.geometry_work is not None:
+            self.geometry_work.cancel()
+        self.geometry_work = None
+        self.geometry_candidate = None
+        self.next_geometry_scan = 1
+
+    def start_geometry_search(self, gray, occlusion):
+        if self.geometry_work is not None or self.lost_frames < self.next_geometry_scan:
+            return
+        self.next_geometry_scan = self.lost_frames + 6
+        reference = replace(self.reference, corners=dict(zip(CORNER_NAMES, self.last_corners)))
+        if self.geometry_worker is None:
+            self.geometry_candidate = find_fretboard(gray, occlusion, reference)
+        else:
+            self.geometry_work = self.geometry_worker.submit(find_fretboard, gray, occlusion, reference)
+
+    def recover_geometry(self, gray, occlusion):
+        if self.geometry_work is not None and self.geometry_work.done():
+            self.geometry_candidate = self.geometry_work.result()
+            self.geometry_work = None
+        if self.geometry_candidate is None:
+            return None
+        search, guess = self.geometry_candidate
+        # The search may have finished a few frames later. Evidence must come
+        # from the camera frame being displayed, including during confirmation.
+        corners = search.align_frets(gray, occlusion, guess)
+        if (corners is not None and self.corner_shift(corners, guess) <= RECOVERY_CORNER_TOLERANCE
+                and search.nut_strength(gray, occlusion, corners) >= MIN_NUT_CONTRAST):
+            transform = cv2.getPerspectiveTransform(self.corners, corners)
+            verified = self.checked_corners(transform, gray.shape)
+            if verified is not None:
+                board = replace(self.reference, corners=dict(zip(CORNER_NAMES, verified)))
+                offsets = self.alignment.measure(gray, occlusion, board, recovering=True, visible_nut=True)
+                if None not in offsets:
+                    polygon = cv2.perspectiveTransform(self.feature_area[None], transform)[0]
+                    dst = self.flow_points(gray, occlusion, polygon)
+                    src = cv2.perspectiveTransform(dst[None], np.linalg.inv(transform))[0] if len(dst) else dst
+                    if len(src) >= MIN_MATCHES and self.covers_board(src):
+                        self.geometry_candidate = search, verified
+                        return (verified, src, dst, True), offsets
+        self.geometry_candidate = None
+        return None
 
     def follow(self, gray, occlusion, win_size=(15, 15), levels=1, from_full=False):
         anchor_gray, anchor_tracks, anchor_corners = self.full_anchor

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Thread
 
@@ -175,7 +176,7 @@ def active_preset(practice, chord, guitar, mute):
     return fallback
 
 
-def run(a):
+def run(a, geometry_worker):
     if not MODEL.is_file():
         raise SystemExit(f"Missing hand tracking model: {MODEL}. Download it using demo/README.md.")
     cap = cv2.VideoCapture(0)
@@ -321,6 +322,8 @@ def run(a):
                 msg = "前 3 格有一部分出框，請把琴頸移回畫面"
             elif tracker.recovery_checks:
                 msg = "正在確認琴弦和品絲…"
+            elif tracker.geometry_work is not None:
+                msg = "正在從全畫面找琴頸…"
             elif tracker.lost_frames <= 5:
                 msg = "正在找回琴頸…"
             else:
@@ -396,8 +399,10 @@ def run(a):
                 practice.move(0)
             if c:
                 corners = mirror_corners(c, w) if mirror else c
+                if tracker is not None:
+                    tracker.reset_geometry_search()
                 try:
-                    tracker = FretboardTracker(camera_frame, corners, hand, guitar)
+                    tracker = FretboardTracker(camera_frame, corners, hand, guitar, geometry_worker)
                 except ValueError as exc:
                     tracker = None
                     calibration_hint = f"校正未成功：{exc}"
@@ -414,6 +419,8 @@ def run(a):
             for s in states.values():
                 s.reset()
 
+    if tracker is not None:
+        tracker.reset_geometry_search()
     cap.release()
     lm.close()
     if cursor is not None:
@@ -448,4 +455,5 @@ if __name__ == "__main__":
         ap.error(f"--bpm must be between {MIN_BPM} and {MAX_BPM}")
     if args.window < 1:
         ap.error("--window must be a positive integer")
-    run(args)
+    with ThreadPoolExecutor(max_workers=1) as geometry_worker:
+        run(args, geometry_worker)
