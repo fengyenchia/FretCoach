@@ -10,9 +10,16 @@ Strings are numbered like guitarists do: 6 = low E ... 1 = high E.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import cv2
 import numpy as np
+from PIL import Image, ImageDraw
+
+if __package__:
+    from .typography import font
+else:
+    from typography import font
 
 # MediaPipe hand landmark indices: (tip, dip) per fretting finger.
 FINGERS = {
@@ -23,6 +30,60 @@ FINGERS = {
 }
 
 FINGER_NAMES = {"index": "食指", "middle": "中指", "ring": "無名指", "pinky": "小指"}
+
+
+@lru_cache(maxsize=128)
+def _number_masks(label, size, bold, outline):
+    face = font(size)
+    fill_stroke = int(bold)
+    border_stroke = fill_stroke + int(outline)
+    left, top, right, bottom = face.getbbox(label, stroke_width=border_stroke)
+
+    def mask(stroke):
+        image = Image.new("L", (right - left, bottom - top))
+        ImageDraw.Draw(image).text((-left, -top), label, font=face, fill=255, stroke_width=stroke)
+        return np.asarray(image, dtype=np.float32) / 255
+
+    return mask(fill_stroke), mask(border_stroke) if outline else None
+
+
+def _paint_number(region, coverage, color):
+    alpha = coverage[:, :, None]
+    foreground = np.asarray(color[:3], dtype=np.float32)
+    if region.shape[2] == 3:
+        region[:] = np.rint(foreground * alpha + region * (1 - alpha))
+        return
+
+    if len(color) == 4:
+        alpha = alpha * (color[3] / 255)
+    behind = region[:, :, 3:] * ((1 - alpha) / 255)
+    opacity = alpha + behind
+    blended = foreground * alpha + region[:, :, :3] * behind
+    np.divide(blended, opacity, out=blended, where=opacity > 0)
+    region[:, :, :3] = np.rint(blended)
+    region[:, :, 3:] = np.rint(opacity * 255)
+
+
+def draw_number(img, number, center, scale, color, *, bold=True, outline=True, visible_rows=None):
+    """Blend a cached font glyph near its anchor without converting the camera frame."""
+    size = max(9, round(scale * 29))
+    fill, border = _number_masks(str(number), size, bold, outline)
+    text_h, text_w = fill.shape
+    img_h, img_w = img.shape[:2]
+    top, bottom = visible_rows if visible_rows is not None else (0, img_h)
+    top, bottom = max(0, top), min(img_h, bottom)
+    if bottom <= top or not img_w:
+        return
+    x_pad = max(0, min(4, (img_w - text_w) // 2))
+    y_pad = max(0, min(4, (bottom - top - text_h) // 2))
+    x = max(x_pad, min(img_w - text_w - x_pad, round(center[0] - text_w / 2)))
+    y = max(top + y_pad, min(bottom - text_h - y_pad, round(center[1] - text_h / 2)))
+    region = img[y:min(y + text_h, bottom), x:x + text_w]
+    height, width = region.shape[:2]
+    if border is not None:
+        _paint_number(region, border[:height, :width], (20, 20, 20))
+    _paint_number(region, fill[:height, :width], color)
+
 
 # Open-position beginner chords: finger -> (string, fret).
 CHORDS = {
@@ -122,29 +183,24 @@ class Fretboard:
     # ---- drawing -------------------------------------------------------
     def draw(self, img, max_fret: int | None = None, color=(0, 200, 255)):
         max_fret = max_fret or self.far_fret
+        img_h, img_w = img.shape[:2]
         for n in range(0, max_fret + 1):
             u = float(fret_distance(n, self.scale_mm))
             a = self.to_image([[u, self.string_v(6, u) - 3], [u, self.string_v(1, u) + 3]])
             cv2.line(img, tuple(map(int, a[0])), tuple(map(int, a[1])), color, 2 if n == 0 else 1, cv2.LINE_AA)
-            if n > 0:
-                p = tuple(map(int, a[0] + [-4, -6]))
-                cv2.putText(img, str(n), p, cv2.FONT_HERSHEY_SIMPLEX, 0.63, (20, 20, 20), 3, cv2.LINE_AA)
-                cv2.putText(img, str(n), p, cv2.FONT_HERSHEY_SIMPLEX, 0.63, color, 1, cv2.LINE_AA)
+            if n > 0 and 0 <= a[0, 0] < img_w and 0 <= a[0, 1] < img_h:
+                draw_number(img, n, a[0] + [0, -14], 0.63, color, bold=False)
         u_end = float(fret_distance(max_fret, self.scale_mm))
-        img_h, img_w = img.shape[:2]
         string_color = (255, 255, 0)
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        (label_w, label_h), _ = cv2.getTextSize("6", font, 0.43, 1)
         for s in range(6, 0, -1):
             pts = self.to_image([[0, self.string_v(s, 0)], [u_end, self.string_v(s, u_end)]])
             cv2.line(img, tuple(map(int, pts[0])), tuple(map(int, pts[1])), string_color, 1, cv2.LINE_AA)
             # Put the number on the headstock side of the nut, away from the finger targets.
+            if not (0 <= pts[0, 0] < img_w and 0 <= pts[0, 1] < img_h):
+                continue
             outward = pts[0] - pts[1]
-            x, y = pts[0] + 14 * outward / max(np.linalg.norm(outward), 1.0)
-            label_at = (max(1, min(img_w - label_w - 1, round(x - label_w / 2))),
-                        max(label_h, min(img_h - 2, round(y + label_h / 2))))
-            cv2.putText(img, str(s), label_at, font, 0.43, (20, 20, 20), 3, cv2.LINE_AA)
-            cv2.putText(img, str(s), label_at, font, 0.43, string_color, 1, cv2.LINE_AA)
+            center = pts[0] + 14 * outward / max(np.linalg.norm(outward), 1.0)
+            draw_number(img, s, center, 0.43, string_color, bold=False)
 
 
 def contact_point(landmarks_px: np.ndarray, finger: str, k: float) -> np.ndarray:

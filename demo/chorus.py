@@ -1,26 +1,49 @@
-"""Score and practice controls for one pass through the chorus."""
+"""Score and timing for the chorus and full-song practice modes."""
+import json
 from bisect import bisect_right
 from dataclasses import dataclass
-from itertools import accumulate
 from math import floor
+from pathlib import Path
 
 
-TITLE = "小手拉大手"
 MIN_BPM = 40
-MAX_BPM = 110
+MAX_BPM = 130
 DEFAULT_BPM = 60
 # Suggested lyric cues for the practice score, one fragment per chord change.
 # These cues follow practice steps and do not represent recording timestamps.
-LYRIC_CUES = (
-    ("給你我的手", "像溫柔野獸", "把自由交給", "草原的遼闊"),
-    ("我們小手拉大手", "一起郊遊", "今天別", "想太多"),
-    ("你是我的夢", "像北方的風", "吹著南方", "暖洋洋的哀愁"),
-    ("我們小手拉大手", "今天加油", "向昨天", "揮揮", "手", ""),
-)
-LYRIC_STARTS = tuple(accumulate(map(len, LYRIC_CUES), initial=0))
+LYRIC_CUES = {
+    "chorus_common": (
+        "給你我的手", "像溫柔野獸", "把自由交給", "草原的遼闊",
+        "我們小手拉大手", "一起郊遊", "今天別", "想太多",
+        "你是我的夢", "像北方的風", "吹著南方", "暖洋洋的哀愁",
+        "我們小手拉大手", "今天加油", "向昨天", "揮揮",
+    ),
+    "ending_1": ("手", ""),
+}
 BEGINNER_STRUM = ("↓", "·") * 4
 STRUM = ("↓", "·", "↓", "↑", "·", "↑", "↓", "↑")
 SPLIT_STRUM = ("↓", "·", "↓", "↑", "↓", "·", "↓", "↑")
+
+
+@dataclass(frozen=True)
+class PracticePreset:
+    label: str
+    mode: str | None
+    strum: str = "beginner"
+    bpm: int = DEFAULT_BPM
+    guitar: str = "steel"
+    mute: bool = False
+    chord: str | None = None
+
+
+PRACTICE_PRESETS = {
+    "beginner_manual": PracticePreset("入門下刷・手動換和弦", "manual"),
+    "beginner_slow": PracticePreset("入門下刷・自動跟拍", "slow"),
+    "standard_manual": PracticePreset("正式上下刷・手動換和弦", "manual", "standard"),
+    "standard_slow": PracticePreset("正式上下刷・自動跟拍", "slow", "standard"),
+    "classical_mute": PracticePreset("古典吉他靜音跟拍", "slow", guitar="classical", mute=True),
+    "single_d": PracticePreset("單獨練 D", None, chord="D"),
+}
 
 
 @dataclass(frozen=True)
@@ -29,31 +52,74 @@ class Step:
     bar: int
     beat: int
     beats: int
-    line: int
+    section_label: str
+    source_mark: str | None
+    lyric: str
 
 
-STEPS = (
-    Step("C", 1, 0, 4, 0), Step("G", 2, 0, 4, 0),
-    Step("Am", 3, 0, 4, 0), Step("Em", 4, 0, 4, 0),
-    Step("F", 5, 0, 4, 1), Step("C", 6, 0, 4, 1),
-    Step("D", 7, 0, 4, 1), Step("G", 8, 0, 4, 1),
-    Step("C", 9, 0, 4, 2), Step("G", 10, 0, 4, 2),
-    Step("Am", 11, 0, 4, 2), Step("Em", 12, 0, 4, 2),
-    Step("F", 13, 0, 4, 3), Step("C", 14, 0, 4, 3),
-    Step("F", 15, 0, 2, 3), Step("G", 15, 2, 2, 3),
-    Step("C", 16, 0, 4, 3), Step("C", 17, 0, 4, 3),
-)
-BAR_COUNT = STEPS[-1].bar
-START_BEATS = tuple((step.bar - 1) * 4 + step.beat for step in STEPS)
-TOTAL_BEATS = BAR_COUNT * 4
+@dataclass(frozen=True)
+class Arrangement:
+    steps: tuple[Step, ...]
+    start_beats: tuple[int, ...]
+    bar_count: int
+
+    @property
+    def total_beats(self):
+        return self.bar_count * 4
+
+
+def build_arrangement(sections, section_order):
+    steps = []
+    bar_number = 0
+    for section_id in section_order:
+        section = sections[section_id]
+        lyrics = iter(LYRIC_CUES.get(section_id, ()))
+        for bar in section["bars"]:
+            bar_number += 1
+            beat = 0
+            for event in bar:
+                beats = event["beats"]
+                if beats not in (2, 4):
+                    raise ValueError(f"Unsupported duration in {section_id}, bar {bar_number}")
+                steps.append(Step(event["chord"], bar_number, beat, beats, section["label"],
+                                  event.get("source_mark"), next(lyrics, "")))
+                beat += beats
+            if beat != 4:
+                raise ValueError(f"Expected four beats in {section_id}, bar {bar_number}")
+    starts = tuple((step.bar - 1) * 4 + step.beat for step in steps)
+    return Arrangement(tuple(steps), starts, bar_number)
+
+
+SCORE_PATH = Path(__file__).with_name("scores") / "xiao-shou-la-da-shou.json"
+_score = json.loads(SCORE_PATH.read_text(encoding="utf-8"))
+TITLE = _score["title"]
+ARRANGEMENTS = {
+    scope: build_arrangement(_score["sections"], order)
+    for scope, order in _score["arrangements"].items()
+}
+
+# Keep the original chorus constants available to callers.
+STEPS = ARRANGEMENTS["chorus"].steps
+START_BEATS = ARRANGEMENTS["chorus"].start_beats
+BAR_COUNT = ARRANGEMENTS["chorus"].bar_count
+TOTAL_BEATS = ARRANGEMENTS["chorus"].total_beats
 
 
 class Practice:
-    def __init__(self, mode: str, bpm: int = DEFAULT_BPM, strum: str = "beginner"):
+    def __init__(self, mode: str, bpm: int = DEFAULT_BPM, strum: str = "beginner", scope: str = "chorus"):
         self.mode = mode
         self.bpm = bpm
         self.strum = strum
-        self.reset()
+        self.scope = ""
+        self.set_scope(scope)
+
+    def set_scope(self, scope: str):
+        if scope not in ARRANGEMENTS:
+            raise ValueError(f"Unknown practice scope: {scope}")
+        if scope != self.scope:
+            self.scope = scope
+            self._arrangement = ARRANGEMENTS[scope]
+            self.reset()
 
     def reset(self):
         self.index = 0
@@ -65,16 +131,20 @@ class Practice:
 
     @property
     def step(self):
-        return STEPS[self.index]
+        return self._arrangement.steps[self.index]
 
     @property
     def upcoming(self):
-        return STEPS[self.index + 1] if self.index + 1 < len(STEPS) else None
+        steps = self._arrangement.steps
+        return steps[self.index + 1] if self.index + 1 < len(steps) else None
+
+    @property
+    def bar_count(self):
+        return self._arrangement.bar_count
 
     @property
     def current_lyric(self):
-        line = self.step.line
-        return LYRIC_CUES[line][self.index - LYRIC_STARTS[line]]
+        return self.step.lyric
 
     @property
     def rhythm(self):
@@ -84,7 +154,7 @@ class Practice:
 
     @property
     def chord_elapsed_beats(self):
-        elapsed = self.position - START_BEATS[self.index]
+        elapsed = self.position - self._arrangement.start_beats[self.index]
         return max(0.0, min(elapsed, self.step.beats))
 
     @property
@@ -98,25 +168,33 @@ class Practice:
         return floor(self.position * 2) % 8
 
     @property
-    def strum_flash(self):
+    def strum_sweep(self) -> tuple[str, float] | None:
+        """Return the stroke and its progress within the brush cue."""
         slot = self.half_beat
         if slot is None or (self.mode == "slow" and self.running_since is None):
             return None
         stroke = self.rhythm[slot]
-        within_slot = self.position - floor(self.position * 2) / 2
-        flash_beats = min(0.35, 0.24 * self.bpm / 60)
-        return stroke if stroke != "·" and within_slot < flash_beats else None
+        if stroke == "·":
+            return None
+        # Use the half-beat phase so changing the tempo keeps the cue on the same string.
+        return stroke, (self.position * 2) % 1.0
+
+    @property
+    def strum_flash(self):
+        sweep = self.strum_sweep
+        return sweep[0] if sweep is not None else None
 
     def move(self, amount: int):
+        length = len(self._arrangement.steps)
         index = self.index + amount
         if self.complete and amount < 0:
-            index = len(STEPS) - 1
-        self.index = max(0, min(index, len(STEPS) - 1))
-        self.position = float(START_BEATS[self.index])
+            index = length - 1
+        self.index = max(0, min(index, length - 1))
+        self.position = float(self._arrangement.start_beats[self.index])
         self.loop_since = None
         self.running_since = None
         self.last_beat = None
-        self.complete = index >= len(STEPS)
+        self.complete = index >= length
 
     def switch_mode(self):
         self.mode = "slow" if self.mode == "manual" else "manual"
@@ -152,7 +230,7 @@ class Practice:
                 if self.loop_since is None:
                     self.loop_since = now
                 elapsed = round((now - self.loop_since) * self.bpm / 60, 6)
-                self.position = START_BEATS[self.index] + elapsed % self.step.beats
+                self.position = self._arrangement.start_beats[self.index] + elapsed % self.step.beats
                 beat = floor(elapsed)
                 if beat != self.last_beat:
                     self.last_beat = beat
@@ -161,13 +239,13 @@ class Practice:
         if self.running_since is None:
             return None
         self.position = round((now - self.running_since) * self.bpm / 60, 6)
-        if self.position >= TOTAL_BEATS:
-            self.index = len(STEPS) - 1
+        if self.position >= self._arrangement.total_beats:
+            self.index = len(self._arrangement.steps) - 1
             self.complete = True
             self.running_since = None
             return None
         beat = floor(self.position)
-        self.index = max(0, bisect_right(START_BEATS, beat) - 1)
+        self.index = max(0, bisect_right(self._arrangement.start_beats, beat) - 1)
         if beat != self.last_beat:
             self.last_beat = beat
             return beat % 4 == 0

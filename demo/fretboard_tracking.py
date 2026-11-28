@@ -41,11 +41,7 @@ class FretboardTracker:
             raise ValueError("四個點沒有圍出指板，請照順序重點琴枕和第五格")
 
         self.edge_lengths = np.linalg.norm(polygon - np.roll(polygon, 1, axis=0), axis=1)
-        self.guitar = guitar
-        self.reference = Fretboard(corners, **guitar)
-        self.playing_area = self.board_region(3)
-        # Nearby frets stay visible when the fretting hand covers the first few positions.
-        self.feature_area = self.board_region(7, margin=1.5)
+        self.set_guitar(guitar)
         self.sift = cv2.SIFT_create(nfeatures=900, contrastThreshold=0.02)
         self.matcher = cv2.BFMatcher(cv2.NORM_L2)
         self.last_corners = self.corners
@@ -61,6 +57,14 @@ class FretboardTracker:
         self.tracks = seed, seed
         self.full_anchor = self.previous_gray, self.tracks
         self.frames_since_match = 0
+
+    def set_guitar(self, guitar):
+        """Rebuild the board geometry without moving the calibrated camera points."""
+        self.guitar = guitar
+        self.reference = Fretboard(dict(zip(CORNER_NAMES, self.corners)), **guitar)
+        self.playing_area = self.board_region(3)
+        # Nearby frets stay visible when the fretting hand covers the first few positions.
+        self.feature_area = self.board_region(7, margin=1.5)
 
     def board_region(self, fret, margin=0):
         u = float(fret_distance(fret, self.reference.scale_mm))

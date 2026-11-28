@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "title": "小手拉大手",
+  "artist": "梁靜茹",
+  "key": "C",
+  "capo_fret": 0,
+  "time_signature": [4, 4],
+  "source": {
+    "url": "https://kanpu8.com/chords/xiao-shou-la-da-shou/",
+    "variant": "和弦簡化",
+    "bpm": 131,
+    "notation_url": "https://kanpu8.com/reading/",
+    "marks": {
+      "↑": "KanPu 譜面記號：向下刷弦或向下琶音"
+    }
+  },
+  "sections": {
+    "intro": {
+      "label": "前奏",
+      "bars": [
+        [{"chord": "F", "beats": 4, "source_mark": "↑"}],
+        [{"chord": "C", "beats": 4, "source_mark": "↑"}],
+        [{"chord": "F", "beats": 2, "source_mark": "↑"}, {"chord": "G", "beats": 2, "source_mark": "↑"}],
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "C", "beats": 4}]
+      ]
+    },
+    "verse": {
+      "label": "主歌",
+      "entry_mark": "║:",
+      "bars": [
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "Am", "beats": 4}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "G", "beats": 4}],
+        [{"chord": "Em", "beats": 4}],
+        [{"chord": "Am", "beats": 4}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "G", "beats": 4}],
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "Am", "beats": 4}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "G", "beats": 4}],
+        [{"chord": "Em", "beats": 4}],
+        [{"chord": "Am", "beats": 4}],
+        [{"chord": "F", "beats": 2}, {"chord": "G", "beats": 2}],
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "Am", "beats": 4}],
+        [{"chord": "D", "beats": 4}],
+        [{"chord": "D", "beats": 4}],
+        [{"chord": "G", "beats": 4}],
+        [{"chord": "G", "beats": 4}]
+      ]
+    },
+    "chorus_common": {
+      "label": "副歌共用段",
+      "entry_mark": "※",
+      "bars": [
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "G", "beats": 4}],
+        [{"chord": "Am", "beats": 4}],
+        [{"chord": "Em", "beats": 4}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "D", "beats": 4}],
+        [{"chord": "G", "beats": 4}],
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "G", "beats": 4}],
+        [{"chord": "Am", "beats": 4}],
+        [{"chord": "Em", "beats": 4}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "F", "beats": 2}, {"chord": "G", "beats": 2}]
+      ]
+    },
+    "ending_1": {
+      "label": "第一次結尾，回主歌",
+      "entry_mark": "(1)",
+      "exit_mark": ":║",
+      "bars": [
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "C", "beats": 4}]
+      ]
+    },
+    "ending_2": {
+      "label": "第二次結尾，間奏後回副歌",
+      "entry_mark": "(2)",
+      "exit_mark": "→※",
+      "bars": [
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "Em", "beats": 2}, {"chord": "Am", "beats": 2}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "Em", "beats": 2}, {"chord": "Am", "beats": 2}],
+        [{"chord": "D", "beats": 4}],
+        [{"chord": "D", "beats": 4}],
+        [{"chord": "G", "beats": 4}],
+        [{"chord": "G", "beats": 4, "source_mark": "↑"}]
+      ]
+    },
+    "ending_3": {
+      "label": "第三次結尾，尾奏",
+      "entry_mark": "(3)",
+      "bars": [
+        [{"chord": "C", "beats": 4, "source_mark": "↑"}],
+        [{"chord": "F", "beats": 4, "source_mark": "↑"}],
+        [{"chord": "C", "beats": 4, "source_mark": "↑"}],
+        [{"chord": "F", "beats": 2, "source_mark": "↑"}, {"chord": "G", "beats": 2, "source_mark": "↑"}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "F", "beats": 4}],
+        [{"chord": "C", "beats": 4}],
+        [{"chord": "C", "beats": 4}]
+      ]
+    }
+  },
+  "arrangements": {
+    "chorus": ["chorus_common", "ending_1"],
+    "full_song": [
+      "intro",
+      "verse",
+      "chorus_common",
+      "ending_1",
+      "verse",
+      "chorus_common",
+      "ending_2",
+      "chorus_common",
+      "ending_3"
+    ]
+  }
+}

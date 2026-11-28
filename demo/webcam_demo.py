@@ -12,10 +12,10 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
-from chorus import DEFAULT_BPM, MAX_BPM, MIN_BPM, Practice
-from fretcoach import CHORDS, FINGERS, FINGER_NAMES, Fretboard, contact_point, fret_distance
+from chorus import DEFAULT_BPM, MAX_BPM, MIN_BPM, PRACTICE_PRESETS, Practice
+from fretcoach import CHORDS, FINGERS, FINGER_NAMES, Fretboard, contact_point, draw_number, fret_distance
 from fretboard_tracking import CORNER_NAMES, FretboardTracker
-from practice_view import ACCENT_BGR, CHORD_SHORTCUTS, FINGER_NUMBER, render
+from practice_view import ACCENT_BGR, CHORD_SHORTCUTS, FINGER_NUMBER, SCOPE_LABELS, draw_strum_strings, render
 
 HERE = Path(__file__).parent
 MODEL = HERE / "models" / "hand_landmarker.task"
@@ -62,11 +62,13 @@ def read_key(delay):
 
 
 def show_frame(frame, chord, practice, feedback, fullscreen, calibrating=False, *,
-               focus_bounds=None, camera_rows=None, full_camera_view=False, show_points=False):
+               focus_bounds=None, camera_rows=None, full_camera_view=False, show_points=False,
+               menu_open=False, selected_preset=None):
     _, _, w, h = cv2.getWindowImageRect(WINDOW)
     image, camera_rect, rows, controls = render(
         frame, chord, practice, feedback, (w, h), fullscreen, calibrating,
         focus_bounds=focus_bounds, camera_rows=camera_rows, full_camera_view=full_camera_view, show_points=show_points,
+        menu_open=menu_open, selected_preset=selected_preset,
     )
     cv2.imshow(WINDOW, image)
     return camera_rect, rows, controls
@@ -105,8 +107,7 @@ def calibrate(frame, chord, practice, fullscreen, camera_rows) -> dict | None:
             image = frame.copy()
             for i, (x, y) in enumerate(pts, start=1):
                 cv2.circle(image, (x, y), 7, (0, 240, 255), -1, cv2.LINE_AA)
-                cv2.putText(image, str(i), (x + 10, y - 6), cv2.FONT_HERSHEY_SIMPLEX,
-                            0.68, (0, 240, 255), 2, cv2.LINE_AA)
+                draw_number(image, i, (x + 18, y - 14), 0.68, (0, 240, 255), visible_rows=camera_rows)
             hint = f"校正 {len(pts) + 1}/4　請點{names[len(pts)]}"
             camera_rect, _, controls = show_frame(
                 image, chord, practice, hint, fullscreen, calibrating=True, camera_rows=camera_rows,
@@ -140,9 +141,7 @@ def draw_contact_pair(image, tip, contact, number):
     cv2.circle(image, raw, 6, RAW_TIP_BLUE, 1, cv2.LINE_AA)
     cv2.circle(image, corrected, 4, black, -1, cv2.LINE_AA)
     cv2.circle(image, corrected, 2, ACCENT_BGR, -1, cv2.LINE_AA)
-    label = (raw[0] + 8, raw[1] - 5)
-    cv2.putText(image, str(number), label, cv2.FONT_HERSHEY_SIMPLEX, 0.46, black, 2, cv2.LINE_AA)
-    cv2.putText(image, str(number), label, cv2.FONT_HERSHEY_SIMPLEX, 0.46, WHITE, 1, cv2.LINE_AA)
+    draw_number(image, number, (raw[0] + 14, raw[1] - 10), 0.46, WHITE)
 
 
 class FingerState:
@@ -172,6 +171,14 @@ def target_world(board: Fretboard, string: int, fret: int):
     return np.array([u, board.string_v(string, u)], dtype=np.float32)
 
 
+def active_preset(practice, chord, guitar, mute):
+    if practice is None:
+        return "single_d" if chord == PRACTICE_PRESETS["single_d"].chord else None
+    settings = practice.mode, practice.strum, practice.bpm, guitar, mute
+    return next((name for name, preset in PRACTICE_PRESETS.items()
+                 if (preset.mode, preset.strum, preset.bpm, preset.guitar, preset.mute) == settings), None)
+
+
 def run(a):
     if not MODEL.is_file():
         raise SystemExit(f"Missing hand tracking model: {MODEL}. Download it using demo/README.md.")
@@ -181,13 +188,17 @@ def run(a):
         cap.release()
         raise SystemExit(camera_error)
     lm = make_video_landmarker()
-    practice = None if a.chord else Practice(a.mode, a.bpm, a.strum)
+    song_practice = Practice(a.mode, a.bpm, a.strum)
+    practice = None if a.chord else song_practice
     chord = a.chord or practice.step.chord
     fullscreen = True
     mirror = True
     show_points = a.show_points
     states = {f: FingerState(a.window) for f in FINGERS}
-    guitar = GUITARS[a.guitar]
+    guitar_name = a.guitar
+    guitar = GUITARS[guitar_name]
+    mute = a.mute
+    menu_open = False
     tracker = None
     calibration_hint = "按 C 校正琴頸，再開始練習"
     lost_since = None
@@ -198,15 +209,46 @@ def run(a):
     controls = {}
     rendered_at = t0
 
+    def apply_preset(preset):
+        nonlocal practice, chord, guitar_name, guitar, mute
+        mute = preset.mute
+        if guitar_name != preset.guitar:
+            guitar_name = preset.guitar
+            guitar = GUITARS[guitar_name]
+            if tracker is not None:
+                tracker.set_guitar(guitar)
+        if preset.chord is not None:
+            practice, chord = None, preset.chord
+        else:
+            practice = song_practice
+            practice.mode, practice.strum, practice.bpm = preset.mode, preset.strum, preset.bpm
+            if practice.complete:
+                practice.reset()
+            else:
+                practice.move(0)
+            chord = practice.step.chord
+        for state in states.values():
+            state.reset()
+
     def on_practice_mouse(event, x, y, *_):
-        if practice is None or event not in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_LBUTTONDBLCLK):
+        nonlocal menu_open
+        if event not in (cv2.EVENT_LBUTTONDOWN, cv2.EVENT_LBUTTONDBLCLK):
             return
-        for name, delta in (("tempo_down", -BPM_STEP), ("tempo_up", BPM_STEP)):
-            if name in controls:
-                left, top, width, height = controls[name]
-                if left <= x < left + width and top <= y < top + height:
-                    practice.change_bpm(delta, rendered_at)
-                    return
+        hit = next((name for name, (left, top, width, height) in controls.items()
+                    if left <= x < left + width and top <= y < top + height), None)
+        if menu_open:
+            if event == cv2.EVENT_LBUTTONDOWN:
+                menu_open = False
+                if hit in PRACTICE_PRESETS:
+                    apply_preset(PRACTICE_PRESETS[hit])
+            return
+        if hit == "mode_menu" and event == cv2.EVENT_LBUTTONDOWN:
+            menu_open = True
+        elif practice is not None:
+            if hit in SCOPE_LABELS:
+                practice.set_scope(hit)
+            elif hit in ("tempo_down", "tempo_up"):
+                practice.change_bpm(BPM_STEP if hit == "tempo_up" else -BPM_STEP, rendered_at)
 
     cv2.setMouseCallback(WINDOW, on_practice_mouse)
 
@@ -237,7 +279,7 @@ def run(a):
                 practice.toggle_play(now)
             # Wait for calibration before starting the manual rhythm and its metronome.
             click = practice.tick(now) if tracker is not None else None
-            if click is not None and not a.mute:
+            if click is not None and not mute:
                 Thread(target=play_click, args=(click,), daemon=True).start()
             if chord != practice.step.chord:
                 chord = practice.step.chord
@@ -259,6 +301,9 @@ def run(a):
             contacts = {finger: contact_point(view_hand, finger, a.k) for finger in CHORDS[chord]}
         if board is not None:
             board.draw(frame)  # grid first, finger markers on top
+        if board is not None and not show_points:
+            sweep = practice.strum_sweep if practice is not None else None
+            draw_strum_strings(frame, board, chord, sweep=sweep)
         if show_points:
             if contacts:
                 markers = frame.copy()
@@ -272,9 +317,7 @@ def run(a):
                 targets[finger] = tuple(map(int, point))
                 cv2.circle(markers, targets[finger], TARGET_RADIUS, (0, 0, 0), -1, cv2.LINE_AA)
                 cv2.circle(markers, targets[finger], TARGET_RADIUS, WHITE, 1, cv2.LINE_AA)
-                x, y = targets[finger]
-                cv2.putText(markers, str(FINGER_NUMBER[finger]), (x - 4, y + 5),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.43, WHITE, 1, cv2.LINE_AA)
+                draw_number(markers, FINGER_NUMBER[finger], targets[finger], 0.43, WHITE, bold=False, outline=False)
         if board is None:
             if tracker is None:
                 msg = calibration_hint
@@ -330,6 +373,8 @@ def run(a):
                 focus_bounds = (float(focus_y.min()), float(focus_y.max()))
         _, camera_rows, controls = show_frame(
             frame, chord, practice, msg, fullscreen, focus_bounds=focus_bounds, show_points=show_points,
+            menu_open=menu_open,
+            selected_preset=active_preset(practice, chord, guitar_name, mute) if menu_open else None,
         )
         rendered_at = now
         key = read_key(1)
@@ -338,6 +383,7 @@ def run(a):
         if key == "m":
             mirror = not mirror
         if key == "c":
+            menu_open = False
             if practice is not None and practice.running_since is not None:
                 practice.toggle_play(time.perf_counter())
             calibration_frame = cv2.flip(camera_frame, 1) if mirror else camera_frame
