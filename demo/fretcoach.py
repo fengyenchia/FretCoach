@@ -64,21 +64,19 @@ def _paint_number(region, coverage, color):
     region[:, :, 3:] = np.rint(opacity * 255)
 
 
-def draw_number(img, number, center, scale, color, *, bold=True, outline=True, visible_rows=None):
+def draw_number(img, number, center, scale, color, *, bold=True, outline=True):
     """Blend a cached font glyph near its anchor without converting the camera frame."""
     size = max(9, round(scale * 29))
     fill, border = _number_masks(str(number), size, bold, outline)
     text_h, text_w = fill.shape
     img_h, img_w = img.shape[:2]
-    top, bottom = visible_rows if visible_rows is not None else (0, img_h)
-    top, bottom = max(0, top), min(img_h, bottom)
-    if bottom <= top or not img_w:
+    if not img_h or not img_w:
         return
     x_pad = max(0, min(4, (img_w - text_w) // 2))
-    y_pad = max(0, min(4, (bottom - top - text_h) // 2))
+    y_pad = max(0, min(4, (img_h - text_h) // 2))
     x = max(x_pad, min(img_w - text_w - x_pad, round(center[0] - text_w / 2)))
-    y = max(top + y_pad, min(bottom - text_h - y_pad, round(center[1] - text_h / 2)))
-    region = img[y:min(y + text_h, bottom), x:x + text_w]
+    y = max(y_pad, min(img_h - text_h - y_pad, round(center[1] - text_h / 2)))
+    region = img[y:y + text_h, x:x + text_w]
     height, width = region.shape[:2]
     if border is not None:
         _paint_number(region, border[:height, :width], (20, 20, 20))
@@ -100,6 +98,13 @@ CHORDS = {
     "D7": {"index": (2, 1), "middle": (3, 2), "ring": (1, 2)},
 }
 
+# Strings 6 to 1, with x for a string that is skipped.
+STRINGS = {
+    "C": "x32010", "G": "320003", "Am": "x02210",
+    "Em": "022000", "F": "xx321x", "D7": "xx0212",
+    "D": "xx0232", "A": "x02220", "E": "022100", "Dm": "xx0231",
+}
+
 
 def fret_distance(n: int | np.ndarray, scale_mm: float) -> np.ndarray:
     """Distance from the nut to fret wire n under 12-tone equal temperament."""
@@ -116,8 +121,8 @@ class Fretboard:
 
     corners: dict
     far_fret: int = 5
-    scale_mm: float = 650.0          # 650 classical, ~645-648 steel-string
-    span_nut_mm: float = 43.0        # 6th-to-1st string distance at the nut
+    scale_mm: float = 645.0
+    span_nut_mm: float = 36.5        # 6th-to-1st string distance at the nut
     span_per_fret_mm: float = 0.35   # string span widens toward the body
     H: np.ndarray = field(init=False)
     H_inv: np.ndarray = field(init=False)

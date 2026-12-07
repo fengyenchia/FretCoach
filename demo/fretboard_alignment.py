@@ -14,6 +14,7 @@ class LineSamples:
     def __init__(self, centers, offsets, axis, flank, minimum_lines, agreement, anchors=()):
         # Each candidate samples a line and two parallel flanks in fretboard millimetres.
         self.offsets = offsets
+        self.centers = centers
         self.minimum_lines = minimum_lines
         self.agreement = agreement
         self.anchors = set(anchors)
@@ -23,7 +24,7 @@ class LineSamples:
         self.shape = points.shape[:-1]
         self.points = points.reshape(-1, 2)
 
-    def measure(self, gray, occlusion, board, *, max_spacing_error=0.0, weak_anchors=False):
+    def find_offsets(self, gray, occlusion, board, *, weak_anchors=False):
         image_points = board.to_image(self.points).reshape(-1, self.shape[-1], 2)
         x, y = (np.ascontiguousarray(image_points[..., axis]) for axis in (0, 1))
         height, width = gray.shape
@@ -59,6 +60,19 @@ class LineSamples:
             if support.sum() < max(4, counts[line, peak] * (0.22 if weak else 0.30)):
                 continue
             found[line] = self.offsets[peak]
+        return found
+
+    def measure(self, gray, occlusion, board, *, max_spacing_error=0.0, weak_anchors=False,
+                anchor_samples=None):
+        found = self.find_offsets(gray, occlusion, board, weak_anchors=weak_anchors)
+        missing = self.anchors - found.keys()
+        if anchor_samples is not None and len(found) == self.shape[0] - 1 and len(missing) == 1:
+            # An outer string can blend into the fretboard near the nut while
+            # remaining visible farther down. Still require evidence for that string.
+            line = next(iter(missing))
+            recovered = anchor_samples.find_offsets(gray, occlusion, board, weak_anchors=weak_anchors)
+            if line in recovered:
+                found[line] = recovered[line]
         if not found:
             return None
         observed = np.array(list(found.values()))
@@ -67,7 +81,10 @@ class LineSamples:
         inliers = {line for line, accepted in zip(found, group) if accepted}
         if (len(inliers) < self.minimum_lines or len(inliers) * 2 <= len(observed)
                 or not self.anchors.issubset(inliers)):
-            return self.measure_with_spacing_error(found, max_spacing_error) if max_spacing_error else None
+            # A fresh whole-frame proposal needs broader evidence before allowing a width mismatch.
+            if max_spacing_error and (not weak_anchors or len(found) >= 5):
+                return self.measure_with_spacing_error(found, max_spacing_error)
+            return None
         return float(np.median(observed[group]))
 
     def measure_with_spacing_error(self, found, max_spacing_error):
@@ -86,6 +103,27 @@ class LineSamples:
         if len(inliers) < self.minimum_lines or len(inliers) * 2 <= len(found):
             return None
         return float(np.median(inliers))
+
+    def measure_partly_covered(self, gray, occlusion, board):
+        found = self.find_offsets(gray, occlusion, board)
+        if len(found) < 4:
+            return None
+        observed = np.array(list(found.values()))
+        agreed = np.abs(observed[:, None] - observed) <= self.agreement
+        group = agreed[agreed.sum(axis=1).argmax()]
+        inliers = {line for line, accepted in zip(found, group) if accepted}
+        missing = self.anchors - inliers
+        if len(inliers) < 4 or len(missing) != 1:
+            return None
+        # A missing outside string is acceptable only when the hand actually
+        # covers its expected path. An unexplained missing line can be a string shift.
+        points = board.to_image(self.centers[next(iter(missing))])
+        height, width = gray.shape
+        inside = (points >= 0).all(axis=1) & (points < (width, height)).all(axis=1)
+        x, y = points[inside].astype(int).T
+        if np.count_nonzero(occlusion[y, x]) < len(points) / 2:
+            return None
+        return float(np.median(observed[group]))
 
 
 class ConfirmedOffset:
@@ -116,31 +154,55 @@ class ConfirmedOffset:
 
 class FretboardAlignment:
     def __init__(self, board):
-        wires = fret_distance(np.arange(board.far_fret + 1), board.scale_mm).astype(np.float32)
-        fret_u = np.broadcast_to(wires[1:, None], (board.far_fret, 25))
+        self.frets, self.strings = self.line_samples(board, 0, board.far_fret)
+        # The fretting hand can hide the first few frets and both outer strings.
+        self.far_frets, self.far_strings = self.line_samples(board, board.far_fret - 1, board.far_fret + 3)
+        end_wires = fret_distance(np.arange(max(0, board.far_fret - 2), board.far_fret + 1), board.scale_mm)
+        self.anchor_samples = self.string_samples(board, end_wires)
+        self.recovery_spacing_error = board.span_nut_mm / 5 * 0.075
+        self.along = ConfirmedOffset(tolerance=1.0, deadband=0.5)
+        self.across = ConfirmedOffset(tolerance=0.65, deadband=0.30)
+
+    @staticmethod
+    def line_samples(board, first, last):
+        wires = fret_distance(np.arange(first, last + 1), board.scale_mm).astype(np.float32)
+        fret_u = np.broadcast_to(wires[1:, None], (last - first, 25))
         fret_v = board.string_v(6, fret_u) + board.span(fret_u) * np.linspace(0.12, 0.88, 25)
-        self.frets = LineSamples(np.stack((fret_u, fret_v), axis=-1), np.arange(-8, 8.5, 0.5),
-                                 axis=0, flank=1.5, minimum_lines=2, agreement=0.8)
+        frets = LineSamples(np.stack((fret_u, fret_v), axis=-1), np.arange(-8, 8.5, 0.5),
+                            axis=0, flank=1.5, minimum_lines=2, agreement=0.8)
+        return frets, FretboardAlignment.string_samples(board, wires)
+
+    @staticmethod
+    def string_samples(board, wires):
         # Stay away from the fret wires when measuring contrast across strings.
         string_u = (wires[:-1, None] + np.diff(wires)[:, None] * np.linspace(0.22, 0.78, 12)).ravel()
         string_u = np.broadcast_to(string_u, (6, string_u.size))
         string_v = board.string_v(np.arange(6, 0, -1)[:, None], string_u)
         # Both outer strings must agree with the interior evidence to reject one-string shifts.
         limit = board.span_nut_mm / 5 * 0.44
-        self.strings = LineSamples(np.stack((string_u, string_v), axis=-1), np.linspace(-limit, limit, 19),
-                                   axis=1, flank=1.25, minimum_lines=3, agreement=0.50, anchors=(0, 5))
-        self.recovery_spacing_error = board.span_nut_mm / 5 * 0.075
-        self.along = ConfirmedOffset(tolerance=1.0, deadband=0.5)
-        self.across = ConfirmedOffset(tolerance=0.65, deadband=0.30)
+        return LineSamples(np.stack((string_u, string_v), axis=-1), np.linspace(-limit, limit, 19),
+                           axis=1, flank=1.25, minimum_lines=3, agreement=0.50, anchors=(0, 5))
 
     def reset(self):
         self.along.reset()
         self.across.reset()
 
-    def measure(self, gray, occlusion, board, *, recovering=False, visible_nut=False):
+    def measure(self, gray, occlusion, board, *, recovering=False, visible_nut=False, partly_covered=False):
         du = self.frets.measure(gray, occlusion, board)
         spacing_error = self.recovery_spacing_error if recovering else 0.0
-        dv = self.strings.measure(gray, occlusion, board, max_spacing_error=spacing_error, weak_anchors=visible_nut)
+        dv = self.strings.measure(gray, occlusion, board, max_spacing_error=spacing_error, weak_anchors=visible_nut,
+                                  anchor_samples=self.anchor_samples if visible_nut else None)
+        if dv is None and partly_covered:
+            dv = self.strings.measure_partly_covered(gray, occlusion, board)
+        if recovering and not visible_nut and occlusion is not None and (du is None or dv is None):
+            far_du = self.far_frets.measure(gray, occlusion, board)
+            far_dv = self.far_strings.measure(gray, occlusion, board, max_spacing_error=spacing_error)
+            if far_dv is None and partly_covered:
+                far_dv = self.far_strings.measure_partly_covered(gray, occlusion, board)
+            if (far_du is not None and far_dv is not None
+                    and (du is None or abs(du - far_du) <= self.along.tolerance)
+                    and (dv is None or abs(dv - far_dv) <= self.across.tolerance)):
+                return far_du, far_dv
         return du, dv
 
     def refine(self, gray, occlusion, board):

@@ -14,6 +14,8 @@ MIN_MATCHES = 8
 FLOW_RECHECK_ERROR = 8.0
 LOCAL_RETRY_SHIFT = 12.0
 RECOVERY_CORNER_TOLERANCE = 6.0
+SHORT_RECOVERY_FRAMES = 2 * CONFIRM_FRAMES
+PARTIAL_GRACE_FRAMES = 12
 FINGERS = ((1, 2, 3, 4), (5, 6, 7, 8), (9, 10, 11, 12), (13, 14, 15, 16), (17, 18, 19, 20))
 
 
@@ -38,7 +40,7 @@ def hand_occlusion(shape, hand):
 
 
 class FretboardTracker:
-    def __init__(self, frame, corners, hand, guitar, geometry_worker=None):
+    def __init__(self, frame, corners, hand, geometry_worker=None):
         self.corners = np.float32([corners[name] for name in CORNER_NAMES])
         polygon = contour(self.corners)
         self.area = cv2.contourArea(polygon, oriented=True)
@@ -50,8 +52,13 @@ class FretboardTracker:
         self.edge_lengths = np.linalg.norm(polygon - np.roll(polygon, 1, axis=0), axis=1)
         self.geometry_worker = geometry_worker
         self.geometry_work = None
-        self.geometry_candidate = None
-        self.set_guitar(guitar)
+        self.reset_geometry_search()
+        self.reference = Fretboard(dict(zip(CORNER_NAMES, self.corners)))
+        self.alignment = FretboardAlignment(self.reference)
+        self.recovery_checks = []
+        self.playing_area = self.board_region(3)
+        # Nearby frets stay visible when the fretting hand covers the first few positions.
+        self.feature_area = self.board_region(self.reference.far_fret + 3, margin=1.5)
         self.sift = cv2.SIFT_create(nfeatures=900, contrastThreshold=0.02)
         self.matcher = cv2.BFMatcher(cv2.NORM_L2)
         self.last_corners = self.corners
@@ -68,17 +75,6 @@ class FretboardTracker:
         self.tracks = seed, seed
         self.full_anchor = self.previous_gray, self.tracks, self.corners
         self.frames_since_match = 0
-
-    def set_guitar(self, guitar):
-        """Rebuild the board geometry without moving the calibrated camera points."""
-        self.guitar = guitar
-        self.reference = Fretboard(dict(zip(CORNER_NAMES, self.corners)), **guitar)
-        self.alignment = FretboardAlignment(self.reference)
-        self.recovery_checks = []
-        self.reset_geometry_search()
-        self.playing_area = self.board_region(3)
-        # Nearby frets stay visible when the fretting hand covers the first few positions.
-        self.feature_area = self.board_region(7, margin=1.5)
 
     def board_region(self, fret, margin=0):
         u = float(fret_distance(fret, self.reference.scale_mm))
@@ -163,7 +159,7 @@ class FretboardTracker:
             self.full_anchor = gray, self.tracks, self.last_corners
         self.lost_frames = 0
         self.out_of_view = False
-        board = Fretboard(dict(zip(CORNER_NAMES, self.last_corners)), **self.guitar)
+        board = replace(self.reference, corners=dict(zip(CORNER_NAMES, self.last_corners)))
         # Keep optical flow and reference matches in the original tracking coordinates.
         if recovering:
             self.frames_since_match = 0
@@ -184,8 +180,12 @@ class FretboardTracker:
                 if (pose is None or (len(matched[1]) >= 2 * MIN_MATCHES and self.covers_board(matched[1]))
                         or self.corner_shift(matched[0], pose[0]) < 9):
                     pose = matched
-                else:
-                    pose = None
+                elif self.flow_error >= FLOW_RECHECK_ERROR or partial or not self.covers_board(pose[1]):
+                    # A weak reference match can land on a repeated fret. If the
+                    # hand limits feature coverage, use the current fret and string
+                    # alignment to decide whether the local flow is still reliable.
+                    if not self.aligned_local_pose(gray, occlusion, pose[0]):
+                        pose = None
             self.frames_since_match = 0
         if pose is None and matched is None and not self.out_of_view:
             # Wider flow can latch onto a neighboring fret. Only use it for small, clean moves.
@@ -199,6 +199,13 @@ class FretboardTracker:
 
     def recovery_poses(self, gray, occlusion):
         # previous_gray and its points stay on the last accepted image until we recover.
+        if occlusion is not None and self.lost_frames <= SHORT_RECOVERY_FRAMES:
+            # A small window can keep tracking the visible frets beside a hand
+            # when a wider one would include the moving fingers.
+            pose = self.follow(gray, occlusion)
+            if (pose is not None and self.flow_error < FLOW_RECHECK_ERROR
+                    and self.corner_shift(pose[0], self.last_corners) <= LOCAL_RETRY_SHIFT):
+                yield pose
         for from_full in (False, True):
             if from_full and self.full_anchor[0] is self.previous_gray:
                 break
@@ -209,28 +216,35 @@ class FretboardTracker:
         if pose is not None:
             yield pose
 
-    def recover(self, gray, occlusion):
-        geometry = self.recover_geometry(gray, occlusion)
-        if geometry is not None:
-            pose, offsets = geometry
-            corners = pose[0]
-        else:
-            for pose in self.recovery_poses(gray, occlusion):
-                corners = pose[0]
-                board = Fretboard(dict(zip(CORNER_NAMES, corners)), **self.guitar)
-                offsets = self.alignment.measure(gray, occlusion, board, recovering=True)
-                if None not in offsets:
-                    break
-            else:
-                self.recovery_checks.clear()
-                self.start_geometry_search(gray, occlusion)
-                return None
+    def recover_locally(self, gray, occlusion):
+        for pose in self.recovery_poses(gray, occlusion):
+            offsets = self.local_alignment(gray, occlusion, pose[0])
+            if None not in offsets:
+                return pose, offsets
+        return None
 
+    def recover(self, gray, occlusion):
+        # During a brief interruption, prefer the last accepted view. A result
+        # arriving from the slower full-frame scan should not interrupt a local recovery.
+        if self.lost_frames <= SHORT_RECOVERY_FRAMES:
+            local = self.recover_locally(gray, occlusion)
+            geometry = None if local is not None else self.recover_geometry(gray, occlusion)
+        else:
+            geometry = self.recover_geometry(gray, occlusion)
+            local = None if geometry is not None else self.recover_locally(gray, occlusion)
+        candidate = local or geometry
+        if candidate is None:
+            self.recovery_checks.clear()
+            self.start_geometry_search(gray, occlusion)
+            return None
+
+        pose, offsets = candidate
+        corners = pose[0]
         self.out_of_view = False
         tolerance = self.alignment.along.tolerance, self.alignment.across.tolerance
-        if any(self.corner_shift(corners, prior_corners) > RECOVERY_CORNER_TOLERANCE
-               or np.any(np.abs(np.subtract(offsets, prior_offsets)) > tolerance)
-               for prior_corners, prior_offsets in self.recovery_checks):
+        if (not self.consistent_recovery_motion(corners)
+                or any(np.any(np.abs(np.subtract(offsets, prior_offsets)) > tolerance)
+                       for _, prior_offsets in self.recovery_checks)):
             self.recovery_checks.clear()
         self.recovery_checks.append((corners, offsets))
         if len(self.recovery_checks) < CONFIRM_FRAMES:
@@ -243,6 +257,19 @@ class FretboardTracker:
         self.recovery_checks.clear()
         self.reset_geometry_search()
         return pose
+
+    def consistent_recovery_motion(self, corners):
+        if not self.recovery_checks:
+            return True
+        previous = self.recovery_checks[-1][0]
+        if self.corner_shift(corners, previous) > LOCAL_RETRY_SHIFT:
+            return False
+        if len(self.recovery_checks) == 1:
+            return True
+        # Compare changes in motion, so a neck that is still moving can pass.
+        earlier = self.recovery_checks[-2][0]
+        predicted = previous + (previous - earlier)
+        return self.corner_shift(corners, predicted) <= RECOVERY_CORNER_TOLERANCE
 
     def reset_geometry_search(self):
         if self.geometry_work is not None:
@@ -270,9 +297,20 @@ class FretboardTracker:
         search, guess = self.geometry_candidate
         # The search may have finished a few frames later. Evidence must come
         # from the camera frame being displayed, including during confirmation.
+        result = self.verify_geometry(gray, occlusion, search, guess)
+        if result is None:
+            for nearby in search.nearby_nut_guesses(gray, occlusion, guess):
+                result = self.verify_geometry(gray, occlusion, search, nearby)
+                if result is not None:
+                    break
+        self.geometry_candidate = (search, result[0][0]) if result is not None else None
+        return result
+
+    def verify_geometry(self, gray, occlusion, search, guess):
         corners = search.align_frets(gray, occlusion, guess)
         if (corners is not None and self.corner_shift(corners, guess) <= RECOVERY_CORNER_TOLERANCE
-                and search.nut_strength(gray, occlusion, corners) >= MIN_NUT_CONTRAST):
+                and search.nut_strength(gray, occlusion, corners) >= MIN_NUT_CONTRAST
+                and not search.fret_before_nut(gray, occlusion, corners)):
             transform = cv2.getPerspectiveTransform(self.corners, corners)
             verified = self.checked_corners(transform, gray.shape)
             if verified is not None:
@@ -283,9 +321,7 @@ class FretboardTracker:
                     dst = self.flow_points(gray, occlusion, polygon)
                     src = cv2.perspectiveTransform(dst[None], np.linalg.inv(transform))[0] if len(dst) else dst
                     if len(src) >= MIN_MATCHES and self.covers_board(src):
-                        self.geometry_candidate = search, verified
                         return (verified, src, dst, True), offsets
-        self.geometry_candidate = None
         return None
 
     def follow(self, gray, occlusion, win_size=(15, 15), levels=1, from_full=False):
@@ -323,12 +359,36 @@ class FretboardTracker:
         # Require another match before trusting a pose supported by so few old points.
         if pose is not None and len(pose[1]) < expected * 0.26:
             return None
-        if pose is not None or self.out_of_view or self.similarity_frames >= 12:
+        if pose is not None or self.out_of_view:
             return pose
-        return self.follow_partial(src, dst, anchor_corners, gray.shape)
+        partial = self.follow_partial(src, dst, anchor_corners, gray.shape)
+        if partial is None or self.similarity_frames < PARTIAL_GRACE_FRAMES:
+            return partial
+        # After a sustained occlusion, require visible frets and strings before
+        # continuing to use motion measured on just part of the neck.
+        return partial if self.aligned_local_pose(gray, occlusion, partial[0]) else None
+
+    def aligned_local_pose(self, gray, occlusion, corners):
+        if (self.flow_error >= FLOW_RECHECK_ERROR
+                or self.corner_shift(corners, self.last_corners) > LOCAL_RETRY_SHIFT):
+            return False
+        du, dv = self.local_alignment(gray, occlusion, corners)
+        return (du is not None and abs(du - self.alignment.along.value) <= 2 * self.alignment.along.tolerance
+                and dv is not None and abs(dv - self.alignment.across.value) <= 2 * self.alignment.across.tolerance)
+
+    def local_alignment(self, gray, occlusion, corners):
+        board = replace(self.reference, corners=dict(zip(CORNER_NAMES, corners)))
+        partly_covered = False
+        if occlusion is not None and self.corner_shift(corners, self.last_corners) <= LOCAL_RETRY_SHIFT:
+            prior = board.to_world(self.last_corners)[:, 1]
+            current = board.to_world(corners)[:, 1]
+            # With an outside string hidden, only trust poses within less than
+            # half a string interval of the last verified position.
+            partly_covered = np.max(np.abs(prior - current)) < board.span_nut_mm * 0.08
+        return self.alignment.measure(gray, occlusion, board, recovering=True, partly_covered=partly_covered)
 
     def follow_partial(self, src, dst, anchor_corners, shape):
-        # Keep shape changes relative to the last well-supported pose, even over many frames.
+        # Fit relative to the last well-supported pose to preserve its perspective.
         anchor_transform = cv2.getPerspectiveTransform(self.corners, anchor_corners)
         anchor_points = cv2.perspectiveTransform(src[None], anchor_transform)[0]
         matrix, inliers = cv2.estimateAffinePartial2D(anchor_points, dst, ransacReprojThreshold=2.5)
@@ -340,7 +400,11 @@ class FretboardTracker:
         center = np.mean(anchor_points[inliers], axis=0)
         deformation = matrix[:, :2] - np.eye(2)
         change = np.max(np.linalg.norm((anchor_corners - center) @ deformation.T, axis=1))
+        # Sustained partial tracking is checked against the strings and frets in follow().
+        # With enough well-spread points, that path can preserve a real change in neck angle.
         linear = np.eye(2) + deformation * min(1.0, 6.0 / max(change, 0.01))
+        if self.similarity_frames >= PARTIAL_GRACE_FRAMES and self.well_spread(src[inliers]):
+            linear = matrix[:, :2]
         motion = dst - anchor_points @ linear.T
         shift = np.median(motion[inliers], axis=0)
         inliers = np.linalg.norm(motion - shift, axis=1) < 2.5

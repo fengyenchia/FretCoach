@@ -8,7 +8,8 @@ from pathlib import Path
 
 MIN_BPM = 60
 MAX_BPM = 130
-DEFAULT_BPM = 120
+DEFAULT_BPM = 60
+TRACKING_PAUSE_SECONDS = 0.35
 # Suggested lyric cues for the practice score, one fragment per chord change.
 # These cues follow practice steps and do not represent recording timestamps.
 LYRIC_CUES = {
@@ -31,8 +32,6 @@ class PracticePreset:
     mode: str | None
     strum: str = "beginner"
     bpm: int = DEFAULT_BPM
-    guitar: str = "steel"
-    mute: bool = False
     chord: str | None = None
 
 
@@ -41,7 +40,6 @@ PRACTICE_PRESETS = {
     "beginner_slow": PracticePreset("入門下刷・自動跟拍", "slow"),
     "standard_manual": PracticePreset("正式上下刷・手動換和弦", "manual", "standard"),
     "standard_slow": PracticePreset("正式上下刷・自動跟拍", "slow", "standard"),
-    "classical_mute": PracticePreset("古典吉他靜音跟拍", "slow", guitar="classical", mute=True),
     "single_d": PracticePreset("單獨練 D", None, chord="D"),
 }
 
@@ -53,7 +51,6 @@ class Step:
     beat: int
     beats: int
     section_label: str
-    source_mark: str | None
     lyric: str
 
 
@@ -81,8 +78,7 @@ def build_arrangement(sections, section_order):
                 beats = event["beats"]
                 if beats not in (2, 4):
                     raise ValueError(f"Unsupported duration in {section_id}, bar {bar_number}")
-                steps.append(Step(event["chord"], bar_number, beat, beats, section["label"],
-                                  event.get("source_mark"), next(lyrics, "")))
+                steps.append(Step(event["chord"], bar_number, beat, beats, section["label"], next(lyrics, "")))
                 beat += beats
             if beat != 4:
                 raise ValueError(f"Expected four beats in {section_id}, bar {bar_number}")
@@ -98,13 +94,6 @@ ARRANGEMENTS = {
     scope: build_arrangement(_score["sections"], order)
     for scope, order in _score["arrangements"].items()
 }
-
-# Keep the original chorus constants available to callers.
-STEPS = ARRANGEMENTS["chorus"].steps
-START_BEATS = ARRANGEMENTS["chorus"].start_beats
-BAR_COUNT = ARRANGEMENTS["chorus"].bar_count
-TOTAL_BEATS = ARRANGEMENTS["chorus"].total_beats
-
 
 class Practice:
     def __init__(self, mode: str, bpm: int = DEFAULT_BPM, strum: str = "beginner", scope: str = "chorus"):
@@ -129,6 +118,38 @@ class Practice:
         self.running_since = None
         self.last_beat = None
         self.complete = False
+        self.fingering_results = {}
+        self.tracking_losses = 0
+        self.longest_loss = 0.0
+        self.reset_tracking_observation()
+
+    def reset_tracking_observation(self):
+        self.tracking_seen = False
+        self.tracking_lost_since = None
+
+    @property
+    def playing(self):
+        return (not self.complete and self.position >= 0
+                and (self.loop_since is not None if self.mode == "manual" else self.running_since is not None))
+
+    def record_tracking(self, visible, now):
+        if visible:
+            self.tracking_seen = True
+        elif self.tracking_seen:
+            if self.tracking_lost_since is None:
+                self.tracking_losses += 1
+                self.tracking_lost_since = now
+        if self.tracking_lost_since is not None:
+            self.longest_loss = max(self.longest_loss, now - self.tracking_lost_since)
+            if visible:
+                self.tracking_lost_since = None
+
+    @property
+    def report(self):
+        judged = len(self.fingering_results)
+        correct = sum(self.fingering_results.values())
+        return (correct, judged - correct, len(self._arrangement.steps) - judged,
+                self.tracking_losses, round(self.longest_loss, 2))
 
     @property
     def step(self):
@@ -185,6 +206,15 @@ class Practice:
         sweep = self.strum_sweep
         return sweep[0] if sweep is not None else None
 
+    @property
+    def fingering_preview(self) -> Step | None:
+        """Cue the next chord from the third actual stroke of the current chord."""
+        slot = self.half_beat
+        if slot is None or (self.mode == "slow" and self.running_since is None):
+            return None
+        strokes = sum(stroke != "·" for stroke in self.rhythm[self.step.beat * 2:slot + 1])
+        return self.upcoming if strokes >= 3 else None
+
     def move(self, amount: int):
         length = len(self._arrangement.steps)
         index = self.index + amount
@@ -196,10 +226,6 @@ class Practice:
         self.running_since = None
         self.last_beat = None
         self.complete = index >= length
-
-    def switch_mode(self):
-        self.mode = "slow" if self.mode == "manual" else "manual"
-        self.move(0)
 
     def change_bpm(self, delta: int, now: float):
         """Change speed at the last tick time, preserving its beat and any click it emitted."""

@@ -1,6 +1,7 @@
 """Find the calibrated guitar grid in a new frame using its visible geometry."""
 
 from dataclasses import replace
+from itertools import chain
 
 import cv2
 import numpy as np
@@ -189,17 +190,23 @@ class GeometrySearch:
         flanks = string_world[:, None] + np.float32([[0, -1.5], [0, 1.5]])[None, :, None]
         self.flanks = board.to_image(flanks).reshape(flanks.shape)
         nut_v = np.linspace(0.12, 0.88, 16) * board.span_nut_mm
-        nut_u = np.array([-10, -6, -4, -2, 3, 6])
-        u, v = np.broadcast_arrays(nut_u[:, None], nut_v)
+        # The calibration point sits at the fretboard edge of the nut. A wider
+        # nut extends farther toward the headstock but shares that same edge.
+        nut_u = np.array([[-10, -6, -4, -2, 3, 6], [-15, -11, -6, -2, 3, 6], [-19, -14, -8, -2, 3, 6]])
+        u, v = np.broadcast_arrays(nut_u[:, :, None], nut_v)
         self.nut = board.to_image(np.stack((u, v), axis=-1)).reshape(*u.shape, 2)
         prior = -float(fret_distance(1, board.scale_mm)) * 2 ** (1 / 12)
+        nut_offsets = prior + np.arange(-8, 9, 2)
+        prior_nut_u = u[None] + nut_offsets[:, None, None, None]
+        self.prior_nut = board.to_image(np.stack((prior_nut_u, np.broadcast_to(v, prior_nut_u.shape)), axis=-1))
+        self.prior_nut = self.prior_nut.reshape(*prior_nut_u.shape, 2)
         positions = prior + np.arange(-10, 10.1, 1)
         u, v = np.broadcast_arrays(positions[:, None, None] + np.array([-1.7, 0, 1.7])[None, :, None],
                                    nut_v[None, None])
         self.prior_wire = board.to_image(np.stack((u, v), axis=-1)).reshape(*u.shape, 2)
         self.samples = np.concatenate([
             self.wires.reshape(-1, 2), self.strings.reshape(-1, 2),
-            self.nut.reshape(-1, 2), self.flanks.reshape(-1, 2),
+            self.nut[0].reshape(-1, 2), self.flanks.reshape(-1, 2),
         ])
         self.fret_offsets = np.arange(-9, 9.1, 0.75)
         frets_u = fret_distance(np.arange(1, board.far_fret + 1), board.scale_mm)
@@ -212,6 +219,16 @@ class GeometrySearch:
         self.fret_samples = board.to_image(np.stack((u, v), axis=-1)).reshape(*u.shape, 2)
         fraction, cross = np.broadcast_arrays(frets_u[:, None] / frets_u[-1], 2 * width_fractions - 1)
         self.fret_fit = np.stack((fraction, fraction * cross), axis=-1)
+
+    def local_candidates(self, gray, occlusion):
+        nearby = self.nearby_nut_guesses(gray, occlusion, self.reference)
+        for guess in chain((self.reference,), nearby):
+            corners = self.align_frets(gray, occlusion, guess)
+            if (corners is not None
+                    and np.max(np.linalg.norm(corners - guess, axis=1)) <= 6
+                    and self.nut_strength(gray, occlusion, corners) >= MIN_NUT_CONTRAST
+                    and not self.fret_before_nut(gray, occlusion, corners)):
+                yield corners
 
     def candidates(self, gray, occlusion):
         dx = cv2.Sobel(gray, cv2.CV_32F, 1, 0)
@@ -227,6 +244,8 @@ class GeometrySearch:
                 tried.append(corners)
                 adjusted = self.refine_candidates(gray, dx, dy, corners, occlusion)
                 for _, strength, pose in sorted(adjusted, key=lambda result: -result[0]):
+                    if strength < MIN_NUT_CONTRAST:
+                        strength = self.nut_strength(gray, occlusion, pose)
                     if strength >= MIN_NUT_CONTRAST and not self.fret_before_nut(gray, occlusion, pose):
                         aligned = self.align_frets(gray, occlusion, pose)
                         if aligned is not None:
@@ -237,19 +256,50 @@ class GeometrySearch:
         nut = cv2.perspectiveTransform(self.nut.reshape(1, -1, 2), matrix)
         return self.nut_response(gray, occlusion, nut.reshape(1, *self.nut.shape))[0]
 
+    def nearby_nut_guesses(self, gray, occlusion, corners):
+        """Translate an asynchronous search result to nearby visible nuts in the current frame."""
+        matrix = cv2.getPerspectiveTransform(self.reference, corners)
+        nut = cv2.perspectiveTransform(self.nut.reshape(1, -1, 2), matrix).reshape(self.nut.shape)
+        axis = np.arange(-24, 25, 3, dtype=np.float32)
+        shifts = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
+        strengths = self.nut_response(gray, occlusion, nut + shifts[:, None, None, None, :])
+        distance = np.linalg.norm(shifts, axis=1)
+        visible = (strengths >= MIN_NUT_CONTRAST) & (distance > 0)
+        if not np.any(visible):
+            return
+        shifts, strengths, distance = shifts[visible], strengths[visible], distance[visible]
+        # The nut is bright across its whole width. Rank shifts by how well
+        # they also line up the actual string ridges, particularly across the neck.
+        strings = cv2.perspectiveTransform(self.strings.reshape(1, -1, 2), matrix)[0]
+        flanks = cv2.perspectiveTransform(self.flanks.reshape(1, -1, 2), matrix)[0].reshape(self.flanks.shape)
+        center = sample(gray, strings + shifts[:, None, :]).reshape(-1, *self.strings.shape[:-1]).astype(np.float32)
+        side_points = flanks + shifts[:, None, None, None, :]
+        sides = sample(gray, side_points).astype(np.float32)
+        contrast = np.maximum((center[:, :, None] - sides).min(axis=2), (sides - center[:, :, None]).min(axis=2))
+        if occlusion is not None:
+            contrast[sample(occlusion, strings + shifts[:, None, :]).reshape(contrast.shape) != 0] = 0
+        score = np.clip(contrast, 0, 32).mean(axis=(1, 2))
+        scores = score + 0.10 * strengths - 0.03 * distance
+        for _ in range(4):
+            best = int(scores.argmax())
+            if not np.isfinite(scores[best]):
+                break
+            yield corners + shifts[best]
+            scores[np.linalg.norm(shifts - shifts[best], axis=1) < 6] = -np.inf
+
     @staticmethod
     def nut_response(gray, occlusion, nut):
         brightness = sample(gray, nut).astype(np.float32)
-        before, after = brightness[:, :2], brightness[:, 4:]
-        inside = brightness[:, 2:4]
+        before, after = brightness[:, :, :2], brightness[:, :, 4:]
+        inside = brightness[:, :, 2:4]
         # A nut has a wider band of same-polarity contrast than a fret wire.
-        bright = np.minimum(inside[:, 0] - before.max(axis=1), inside[:, 1] - after.max(axis=1))
-        dark = np.minimum(before.min(axis=1) - inside[:, 0], after.min(axis=1) - inside[:, 1])
+        bright = np.minimum(inside[:, :, 0] - before.max(axis=2), inside[:, :, 1] - after.max(axis=2))
+        dark = np.minimum(before.min(axis=2) - inside[:, :, 0], after.min(axis=2) - inside[:, :, 1])
         strength = np.maximum(bright, dark)
-        valid = ((nut >= 1) & (nut < np.array(gray.shape[::-1]) - 1)).all(axis=-1).all(axis=1)
+        valid = ((nut >= 1) & (nut < np.array(gray.shape[::-1]) - 1)).all(axis=-1).all(axis=2)
         if occlusion is not None:
-            valid &= sample(occlusion, nut).max(axis=1) == 0
-        return np.median(np.clip(strength, 0, 48) * valid, axis=-1)
+            valid &= sample(occlusion, nut).max(axis=2) == 0
+        return np.median(np.clip(strength, 0, 48) * valid, axis=-1).max(axis=1)
 
     def align_frets(self, gray, occlusion, corners):
         matrix = cv2.getPerspectiveTransform(self.reference, corners)
@@ -296,20 +346,26 @@ class GeometrySearch:
             valid &= sample(occlusion, points)[0].max(axis=1) == 0
         front, center, back = sample(gray, points).astype(np.float32)[0].transpose(1, 0, 2)
         ridge = np.maximum(np.minimum(center - front, center - back), np.minimum(front - center, back - center))
-        return np.any((valid & (ridge >= 9)).mean(axis=1) >= 0.55)
+        if np.any((valid & (ridge >= 9)).mean(axis=1) >= 0.55):
+            return True
+        # The actual nut may be too wide for the narrow fret-wire sampler.
+        bands = cv2.perspectiveTransform(self.prior_nut.reshape(1, -1, 2), matrix).reshape(self.prior_nut.shape)
+        return np.any(self.nut_response(gray, occlusion, bands) >= MIN_NUT_CONTRAST)
 
     def measure(self, candidates, fret_edges, string_edges, gray, occlusion, sharp):
         projections = np.stack([
             cv2.perspectiveTransform(self.samples[None], cv2.getPerspectiveTransform(self.reference, p))[0]
             for p in candidates
         ])
-        sizes = np.cumsum([self.wires.size // 2, self.strings.size // 2, self.nut.size // 2])
+        sizes = np.cumsum([self.wires.size // 2, self.strings.size // 2, self.nut[0].size // 2])
         wires, strings, nut, flanks = np.split(projections, sizes, axis=1)
         wires = wires.reshape(-1, *self.wires.shape)
         strings = strings.reshape(-1, *self.strings.shape)
-        nut = nut.reshape(-1, *self.nut.shape)
+        nut = nut.reshape(-1, 1, *self.nut.shape[1:])
         frets = sample(fret_edges, wires).mean(axis=-1)
         string_contrast = sample(string_edges, strings).mean(axis=-1)
+        # Keep the original narrow-band score for pose ranking. The wider
+        # sampler is reserved for validation so it cannot pull the grid off-center.
         strength = self.nut_response(gray, occlusion, nut)
         fret_score = np.mean(np.sqrt(frets[:, 1:]), axis=1) ** 2
         string_score = np.mean(np.sqrt(string_contrast), axis=1) ** 2
@@ -373,13 +429,30 @@ class GeometrySearch:
 
 def find_fretboard(gray, occlusion, board):
     """Search one fresh frame. The caller still confirms the result on live frames."""
-    search = GeometrySearch(board)
-    alignment = FretboardAlignment(board)
-    for corners in search.candidates(gray, occlusion):
+    # Keep the coarse search and the corner refinement in a consistent orientation.
+    # Convert any match back so live verification uses the actual camera coordinates.
+    reverse = board.corners["nut_6"][0] > board.corners["far_6"][0]
+    if reverse:
+        width = gray.shape[1]
+        flipped = {name: (width - 1 - x, y) for name, (x, y) in board.corners.items()}
+        search_board = replace(board, corners=flipped)
+        search_gray = cv2.flip(gray, 1)
+        search_occlusion = cv2.flip(occlusion, 1) if occlusion is not None else None
+    else:
+        search_board, search_gray, search_occlusion = board, gray, occlusion
+    search = GeometrySearch(search_board)
+    alignment = FretboardAlignment(search_board)
+    candidates = chain(search.local_candidates(search_gray, search_occlusion),
+                       search.candidates(search_gray, search_occlusion))
+    for corners in candidates:
         if not cv2.isContourConvex(corners[[0, 2, 3, 1]]):
             continue
-        proposal = replace(board, corners=dict(zip(board.corners, corners)))
-        offsets = alignment.measure(gray, occlusion, proposal, recovering=True, visible_nut=True)
+        proposal = replace(search_board, corners=dict(zip(search_board.corners, corners)))
+        offsets = alignment.measure(search_gray, search_occlusion, proposal, recovering=True, visible_nut=True)
         if None not in offsets:
+            if reverse:
+                corners = corners.copy()
+                corners[:, 0] = width - 1 - corners[:, 0]
+                return GeometrySearch(board), corners
             return search, corners
     return None

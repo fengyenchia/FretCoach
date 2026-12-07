@@ -1,20 +1,19 @@
 """Windows practice screen. Keep the video and its overlays in camera coordinates."""
 from functools import lru_cache
-from math import ceil, floor, isfinite
+from math import ceil, floor
 
 import cv2
 import numpy as np
 from PIL import Image, ImageColor, ImageDraw
 
 from chorus import MAX_BPM, MIN_BPM, ORIGINAL_BPM, PRACTICE_PRESETS, TITLE
-from fretcoach import CHORDS, FINGER_NAMES, draw_number, fret_distance
+from fretcoach import CHORDS, FINGER_NAMES, STRINGS, draw_number, fret_distance
 from typography import font
 
 
 WIDTH = 960
 HEADER_HEIGHT = 220
 CALIBRATION_HEIGHT = 58
-VIDEO_HEIGHT = 456
 FOOTER_HEIGHT = 112
 FULLSCREEN_LAYOUT_HEIGHT = 1100
 PANEL_PADDING = 40
@@ -36,23 +35,19 @@ ACCENT = "#FFE460"
 ACTIVE_CARD = "#FFE460"
 STRUM_GUIDE = "#BDA638"
 STRUM_TRAIL = "#DDC446"
+NEXT_FINGER_MARK = "#FF47AE"
 
 ACTIVE_CARD_FILL = (*ImageColor.getrgb(ACTIVE_CARD), 0x26)
 ACCENT_BGR = ImageColor.getrgb(ACCENT)[::-1]
 STRUM_GUIDE_BGR = ImageColor.getrgb(STRUM_GUIDE)[::-1]
 STRUM_TRAIL_BGR = ImageColor.getrgb(STRUM_TRAIL)[::-1]
+NEXT_FINGER_MARK_BGR = ImageColor.getrgb(NEXT_FINGER_MARK)[::-1]
 
 FINGER_NUMBER = {"index": 1, "middle": 2, "ring": 3, "pinky": 4}
 CHORD_SHORTCUTS = tuple(zip("123456", ("C", "G", "Am", "Em", "F", "D")))
 COMMON_SHORTCUTS = "C 校正　M 鏡像　Esc 離開"
 CALIBRATION_SHORTCUTS = "C 取消校正　Esc 離開"
 SCOPE_LABELS = {"chorus": "副歌", "full_song": "整首"}
-STRINGS = {
-    "C": "x32010", "G": "320003", "Am": "x02210",
-    "Em": "022000", "F": "xx321x", "D7": "xx0212",
-    "D": "xx0232", "A": "x02220", "E": "022100", "Dm": "xx0231",
-}
-
 
 def played_strings(chord):
     return tuple(6 - index for index, state in enumerate(STRINGS[chord]) if state != "x")
@@ -177,13 +172,29 @@ def chord_shortcuts(draw, start, end, chord):
 
 
 def mode_button(panel_width):
-    width = min(322, 260 + (panel_width - WIDTH) // 2)
+    width = (min(260, 210 + (panel_width - WIDTH) // 2) if panel_width < 1160
+             else min(322, 260 + (panel_width - WIDTH) // 2))
     return panel_width - PANEL_PADDING - width, 8, width, 46
 
 
 def tempo_buttons(panel_width):
     right = mode_button(panel_width)[0] - 12
-    return (right - 220, 8, 50, 46), (right - 50, 8, 50, 46)
+    width, button_width = (188, 42) if panel_width < 1160 else (220, 50)
+    return (right - width, 8, button_width, 46), (right - button_width, 8, button_width, 46)
+
+
+def chord_card_widths(panel_width):
+    body = panel_width - 2 * PANEL_PADDING - 24
+    return round(body * 0.28), round(body * 0.24)
+
+
+def metronome_button(panel_width):
+    left, top, width, height = scope_buttons(panel_width)["full_song"]
+    return left + width + 8, top, metronome_width(panel_width), height
+
+
+def metronome_width(panel_width):
+    return 106 if panel_width < 1160 else 124
 
 
 def draw_mode_button(draw, panel_width, label, expanded):
@@ -238,9 +249,10 @@ def draw_tempo(draw, panel_width, bpm):
 
 
 def scope_buttons(panel_width):
-    tab_width, stride = 92, 100
+    tab_width, stride = (72, 80) if panel_width < 1160 else (92, 100)
     tempo_left = tempo_buttons(panel_width)[0][0]
-    left = min(panel_width // 2 - 112, tempo_left - 12 - stride - tab_width)
+    group_width = stride + tab_width + 8 + metronome_width(panel_width)
+    left = min(panel_width // 2 - 112, tempo_left - 12 - group_width)
     _, control_top, _, control_height = mode_button(panel_width)
     tab_height = 34
     top = control_top + (control_height - tab_height) // 2
@@ -258,7 +270,7 @@ def draw_scopes(draw, panel_width, selected):
 
 @lru_cache(maxsize=64)
 def header(panel_width, pixel_size, chord, upcoming, bar, split_beat, half_beat, mode, mode_label, status,
-           rhythm=(), flash=None, bpm=None, scope=None, bar_count=0, menu_open=False):
+           rhythm=(), flash=None, bpm=None, scope=None, bar_count=0, menu_open=False, metronome_enabled=True):
     draw = PanelDraw((panel_width, HEADER_HEIGHT), pixel_size)
     draw_mode_button(draw, panel_width, mode_label, menu_open)
     _, control_top, _, control_height = mode_button(panel_width)
@@ -277,22 +289,32 @@ def header(panel_width, pixel_size, chord, upcoming, bar, split_beat, half_beat,
     text(draw, PANEL_PADDING, title_y, title, size=34)
     right = panel_width - PANEL_PADDING
     gap = 12
-    body = right - PANEL_PADDING - 2 * gap
-    current_w = round(body * 0.28)
+    current_w, next_w = chord_card_widths(panel_width)
     chord_card(draw, PANEL_PADDING, current_w, chord, True)
     next_x = PANEL_PADDING + current_w + gap
     if mode == "single":
         chord_shortcuts(draw, next_x, right, chord)
     else:
         draw_scopes(draw, panel_width, scope)
+        draw_metronome(draw, panel_width, metronome_enabled)
         draw_tempo(draw, panel_width, bpm)
-        next_w = round(body * 0.24)
         chord_card(draw, next_x, next_w, upcoming, False)
-        draw_rhythm(draw, next_x + next_w + gap, right, bar, bar_count, split_beat, half_beat,
-                    rhythm, flash)
+        draw_rhythm(draw, next_x + next_w + gap, right, bar, bar_count, split_beat, half_beat, rhythm, flash)
         text(draw, PANEL_PADDING, 204, "換和弦進度" if mode == "slow" else "循環拍數",
              size=22, bold=False)
     return draw.bgra()
+
+
+def draw_metronome(draw, panel_width, metronome_enabled):
+    x, y, w, h = metronome_button(panel_width)
+    draw.rounded_rectangle((x, y, x + w - 1, y + h - 1), radius=7, fill=CARD, outline=SOFT)
+    square_x, square_y = x + 9, y + (h - 16) // 2
+    draw.rounded_rectangle((square_x, square_y, square_x + 16, square_y + 16), radius=3,
+                           fill=ACCENT if metronome_enabled else CARD, outline=ACCENT if metronome_enabled else SOFT)
+    if metronome_enabled:
+        draw.line((square_x + 3, square_y + 8, square_x + 7, square_y + 12,
+                   square_x + 13, square_y + 4), fill=DARK, width=2)
+    text(draw, x + 35, y + h // 2, "節拍聲", size=fit_font_size("節拍聲", 21, w - 43, bold=False), bold=False)
 
 
 def draw_rhythm(draw, left, right, bar, bar_count, split_beat, half_beat, rhythm, flash):
@@ -379,13 +401,12 @@ def centered_lines(draw, x, y, lines, size, color=INK, anchor="lm", *, bold=True
 
 
 @lru_cache(maxsize=128)
-def footer(panel_width, pixel_size, lyric, feedback, full_view_button, show_points, finger_guide):
+def footer(panel_width, pixel_size, lyric, feedback, show_points, finger_guide, sound_feedback):
     draw = PanelDraw((panel_width, FOOTER_HEIGHT), pixel_size)
     center_x, row_center_y = panel_width // 2, FOOTER_HEIGHT // 2
     column_gap = 24
     center_lines = (lyric,) if lyric else ()
     center_size = 37
-    center_bold = not (show_points or finger_guide)
     if show_points:
         center_lines = ("藍圈：原始指尖　橘點：補償後", "1 食指　2 中指　3 無名指　4 小指")
         center_size = 25
@@ -394,12 +415,12 @@ def footer(panel_width, pixel_size, lyric, feedback, full_view_button, show_poin
         center_size = 25
     center_width = 0
     if center_lines:
-        center_width = max(text_width(line, center_size, bold=center_bold) for line in center_lines)
+        center_width = max(text_width(line, center_size, bold=False) for line in center_lines)
         center_space = 2 * (center_x - PANEL_PADDING - column_gap)
         if center_width > center_space:
             center_size = max(1, int(center_size * center_space / center_width))
-            center_width = max(text_width(line, center_size, bold=center_bold) for line in center_lines)
-        centered_lines(draw, center_x, row_center_y, center_lines, center_size, anchor="mm", bold=center_bold)
+            center_width = max(text_width(line, center_size, bold=False) for line in center_lines)
+        centered_lines(draw, center_x, row_center_y, center_lines, center_size, anchor="mm", bold=False)
 
     feedback_lines = (feedback,)
     feedback_size = 29
@@ -417,23 +438,49 @@ def footer(panel_width, pixel_size, lyric, feedback, full_view_button, show_poin
         if natural_width > available:
             feedback_size = max(1, int(feedback_size * available / natural_width))
     centered_lines(draw, PANEL_PADDING, row_center_y, feedback_lines, feedback_size, bold=False)
-    if full_view_button is not None:
-        x, y, w, h = full_view_button
-        draw.rounded_rectangle((x, y, x + w - 1, y + h - 1), radius=8, fill=CARD, outline=SOFT)
-        text(draw, x + w // 2, y + h // 2, "查看完整畫面", size=25, anchor="mm", bold=False)
+    if sound_feedback:
+        available = max(1, int(center_x - center_width / 2) - PANEL_PADDING - column_gap)
+        size = fit_font_size(sound_feedback, 29, available, bold=False)
+        text(draw, panel_width - PANEL_PADDING, row_center_y, sound_feedback, size=size, anchor="rm", bold=False)
     return draw.bgra()
 
 
-def render(frame, chord, practice, feedback, window_size, fullscreen, calibrating=False, *,
-           focus_bounds=None, camera_rows=None, full_camera_view=False, show_points=False,
-           menu_open=False, selected_preset=None):
-    """Return the window image, camera rectangle, source rows and clickable controls."""
+REPORT_SIZE = (740, 286)
+
+
+@lru_cache(maxsize=16)
+def practice_report(summary, pixel_size):
+    draw = PanelDraw(REPORT_SIZE, pixel_size)
+    draw.rounded_rectangle((0, 0, 739, 285), radius=22, fill="#151F25")
+    correct, wrong, unjudged, losses, longest = summary
+    total = correct + wrong + unjudged
+    text(draw, 36, 44, "練習報告", size=33, bold=False)
+    entries = (("正確", correct, "#77DBB6"), ("按錯", wrong, "#FF8C95"), ("無法判斷", unjudged, "#8A9AA4"))
+    edge = 36
+    count_so_far = 0
+    for index, (label, count, color) in enumerate(entries):
+        count_so_far += count
+        next_edge = 36 + round(668 * count_so_far / total)
+        if next_edge > edge:
+            draw.rounded_rectangle((edge, 78, next_edge - 1, 105), radius=1, fill=color)
+        edge = next_edge
+        x = 36 + index * 223
+        draw.ellipse((x, 124, x + 12, 136), fill=color)
+        text(draw, x + 22, 130, f"{label} {count} 個", size=24, color=color if label == "按錯" else INK, bold=False)
+    text(draw, 36, 162, "以每次和弦最後一次穩定的指位判定為準", size=21, color=SOFT, bold=False)
+    draw.line((36, 188, 704, 188), width=1, fill=SOFT)
+    text(draw, 36, 221, f"琴頸追蹤中斷 {losses} 次", size=26, bold=False)
+    text(draw, 382, 221, f"最久中斷 {longest:.2f} 秒" if losses else "最久中斷 —", size=26, bold=False)
+    return draw.bgra()
+
+
+def render(frame, chord, practice, feedback, window_size, calibrating=False, *,
+           show_points=False, menu_open=False, selected_preset=None, sound_feedback=None, metronome_enabled=True):
+    """Return the window image, camera rectangle and clickable controls."""
     width, height = window_size
-    windowed_height = HEADER_TOP_PADDING + HEADER_HEIGHT + VIDEO_HEIGHT + FOOTER_HEIGHT
     if width < 3 or height < 3:
-        width, height = WIDTH, windowed_height
-    layout_height = FULLSCREEN_LAYOUT_HEIGHT if fullscreen else windowed_height
-    scale = min(width / WIDTH, height / layout_height)
+        width, height = WIDTH, FULLSCREEN_LAYOUT_HEIGHT
+    scale = min(width / WIDTH, height / FULLSCREEN_LAYOUT_HEIGHT)
     panel_width = max(WIDTH, min(1600, int(width * 0.94 / scale)))
 
     def panel_pixels(layout_width, layout_height):
@@ -441,11 +488,6 @@ def render(frame, chord, practice, feedback, window_size, fullscreen, calibratin
 
     top_layout_height = CALIBRATION_HEIGHT if calibrating else HEADER_HEIGHT
     top_pixels = panel_pixels(panel_width, top_layout_height)
-    overlay = fullscreen and not full_camera_view
-    full_view_button = None
-    if calibrating and overlay:
-        button_w, button_h = 216, 48
-        full_view_button = (panel_width - PANEL_PADDING - button_w, (FOOTER_HEIGHT - button_h) // 2, button_w, button_h)
     lyric = None
     finger_guide = ()
     shortcuts = COMMON_SHORTCUTS
@@ -482,37 +524,27 @@ def render(frame, chord, practice, feedback, window_size, fullscreen, calibratin
                      current.beat if current.beats == 2 else None,
                      practice.half_beat, practice.mode, mode_label, status,
                      practice.rhythm, practice.strum_flash, practice.bpm,
-                     practice.scope, practice.bar_count, menu_open=menu_open)
+                     practice.scope, practice.bar_count, menu_open=menu_open, metronome_enabled=metronome_enabled)
         lyric = practice.current_lyric
         if not lyric and practice.scope == "full_song":
             lyric = current.section_label
         top = top.copy()
         draw_chord_progress(top, panel_width, practice)
 
-    bottom = footer(panel_width, panel_pixels(panel_width, FOOTER_HEIGHT), lyric, feedback, full_view_button,
-                    show_points and not calibrating, finger_guide)
+    bottom = footer(panel_width, panel_pixels(panel_width, FOOTER_HEIGHT), lyric, feedback,
+                    show_points and not calibrating, finger_guide, sound_feedback)
     top_pad = round(HEADER_TOP_PADDING * scale)
     top_h = top_pad + top.shape[0]
     bottom_h = bottom.shape[0]
     screen = np.zeros((height, width, 3), dtype=np.uint8)
-    camera_top = 0 if overlay else top_h
-    camera_area = screen if overlay else screen[top_h:-bottom_h]
-    if camera_rows is None:
-        camera_rows = (focus_camera_rows(frame.shape[:2], camera_area.shape[:2], focus_bounds)
-                       if overlay else (0, frame.shape[0]))
-    first_row, last_row = camera_rows
-    x, y, camera_w, camera_h = place_image(frame[first_row:last_row], camera_area)
+    camera_rect = place_image(frame, screen)
     top_band, bottom_band = screen[:top_h], screen[-bottom_h:]
-    if overlay:
-        cv2.convertScaleAbs(top_band, dst=top_band, alpha=1 - HEADER_OPACITY)
-        cv2.convertScaleAbs(bottom_band, dst=bottom_band, alpha=1 - FOOTER_OPACITY)
+    cv2.convertScaleAbs(top_band, dst=top_band, alpha=1 - HEADER_OPACITY)
+    cv2.convertScaleAbs(bottom_band, dst=bottom_band, alpha=1 - FOOTER_OPACITY)
     hx, hy, hw, hh = place_image(top, top_band[top_pad:])
     header_placement = hx, top_pad + hy, hw, hh
-    footer_x, footer_y, footer_w, footer_h = place_image(bottom, bottom_band)
+    place_image(bottom, bottom_band)
     controls = {}
-    if full_view_button is not None:
-        controls["full_view"] = map_control(full_view_button, (panel_width, FOOTER_HEIGHT),
-                                           (footer_x, height - bottom_h + footer_y, footer_w, footer_h))
     if not calibrating:
         button = map_control(mode_button(panel_width), (panel_width, HEADER_HEIGHT), header_placement)
         controls["mode_menu"] = button
@@ -527,8 +559,12 @@ def render(frame, chord, practice, feedback, window_size, fullscreen, calibratin
         if practice is not None:
             buttons = dict(zip(("tempo_down", "tempo_up"), tempo_buttons(panel_width)))
             buttons.update(scope_buttons(panel_width))
+            buttons["toggle_metronome"] = metronome_button(panel_width)
             for name, rect in buttons.items():
                 controls[name] = map_control(rect, (panel_width, HEADER_HEIGHT), header_placement)
+            if practice.complete:
+                report = practice_report(practice.report, panel_pixels(*REPORT_SIZE))
+                place_image(report, screen[top_h + shortcut_h + round(24 * scale):-bottom_h])
         if menu_open:
             menu_layout = MENU_WIDTH, 2 * MENU_PADDING + MENU_ROW_HEIGHT * len(PRACTICE_PRESETS)
             menu_w, menu_h = panel_pixels(*menu_layout)
@@ -541,7 +577,7 @@ def render(frame, chord, practice, feedback, window_size, fullscreen, calibratin
                 row = (MENU_PADDING, MENU_PADDING + index * MENU_ROW_HEIGHT,
                        MENU_WIDTH - 2 * MENU_PADDING, MENU_ROW_HEIGHT)
                 controls[name] = map_control(row, menu_layout, placement)
-    return screen, (x, y + camera_top, camera_w, camera_h), camera_rows, controls
+    return screen, camera_rect, controls
 
 
 def map_control(rect, source_size, placement):
@@ -551,33 +587,6 @@ def map_control(rect, source_size, placement):
     x0, x1 = (round(edge * dst_w / src_w) for edge in (x, x + w))
     y0, y1 = (round(edge * dst_h / src_h) for edge in (y, y + h))
     return left + x0, top + y0, x1 - x0, y1 - y0
-
-
-def focus_camera_rows(source_shape, destination_shape, focus_bounds):
-    """Choose a vertical crop that leaves the focus area in frame."""
-    height, width = source_shape
-    dest_h, dest_w = destination_shape
-    scale = min(dest_w / width, 1.35 * dest_h / height)
-    crop_h = min(height, ceil(dest_h / scale))
-    if crop_h >= height:
-        return 0, height
-
-    if focus_bounds is None:
-        top = round(0.72 * (height - crop_h))
-    else:
-        first, last = focus_bounds
-        if not (isfinite(first) and isfinite(last) and 0 <= last and first < height and first <= last):
-            return 0, height
-        margin = round(height * 0.065)
-        first = max(0, floor(first) - margin)
-        last = min(height, ceil(last) + margin + 1)
-        crop_h = max(crop_h, last - first)
-        if crop_h >= height:
-            return 0, height
-        top = (first + last - crop_h) // 2
-
-    top = max(0, min(top, height - crop_h))
-    return top, top + crop_h
 
 
 def place_image(image, destination):
