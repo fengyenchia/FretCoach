@@ -118,7 +118,13 @@ class Practice:
         self.running_since = None
         self.last_beat = None
         self.complete = False
+        self.report_bpm = None
         self.fingering_results = {}
+        self.sound_results = {}
+        self.sound_reasons = {}
+        self._last_scheduled_strum = None
+        self._next_sound_event_id = 0
+        self.report_saved_path = None
         self.tracking_losses = 0
         self.longest_loss = 0.0
         self.reset_tracking_observation()
@@ -150,6 +156,69 @@ class Practice:
         correct = sum(self.fingering_results.values())
         return (correct, judged - correct, len(self._arrangement.steps) - judged,
                 self.tracking_losses, round(self.longest_loss, 2))
+
+    @property
+    def sound_report(self):
+        results = [result for segment in self.sound_results.values() for result in segment]
+        return (sum(result is True for result in results),
+                sum(result is False for result in results),
+                sum(result is None for result in results),
+                sum(result == "missing" for result in results), len(results))
+
+    @property
+    def report_details(self):
+        return tuple(
+            (step.bar, step.beat + 1, step.chord, self.fingering_results.get(index),
+             tuple(self.sound_results.get(index, ())),
+             tuple(self.sound_reasons.get(index, ())))
+            for index, step in enumerate(self._arrangement.steps)
+        )
+
+    def record_sound_result(self, result, reason=None, *, index=None):
+        index = self.index if index is None else index
+        self.sound_results.setdefault(index, []).append(result)
+        self.sound_reasons.setdefault(index, []).append(reason if result is None else None)
+
+    def schedule_strums(self, now: float):
+        """Schedule every crossed score slot, including slots crossed by a slow frame."""
+        if not self.playing and not self.complete:
+            return []
+        manual = self.mode == "manual"
+        position = ((now - self.loop_since) * self.bpm / 60 if manual and self.loop_since is not None
+                    else self.position)
+        last_slot = floor(position * 2)
+        if not manual:
+            last_slot = min(last_slot, self._arrangement.total_beats * 2 - 1)
+        previous = self._last_scheduled_strum
+        first_slot = 0 if previous is None else previous + 1
+        events = []
+        for absolute_slot in range(first_slot, last_slot + 1):
+            if absolute_slot < 0:
+                continue
+            beat = absolute_slot / 2
+            if manual:
+                index = self.index
+                slot = self.step.beat * 2 + absolute_slot % (self.step.beats * 2)
+            else:
+                index = max(0, bisect_right(self._arrangement.start_beats, beat) - 1)
+                slot = absolute_slot % 8
+            step = self._arrangement.steps[index]
+            rhythm = BEGINNER_STRUM if self.strum == "beginner" else (
+                SPLIT_STRUM if step.beats == 2 else STRUM)
+            stroke = rhythm[slot]
+            if stroke == "·":
+                continue
+            gap_beats = 1.0 if self.strum == "beginner" else 0.5
+            window = min(0.45, gap_beats * 60 / self.bpm * 0.8)
+            expected_at = now - (position - beat) * 60 / self.bpm
+            events.append({"id": self._next_sound_event_id, "index": index,
+                           "chord": step.chord, "stroke": stroke,
+                           "expected_at": expected_at,
+                           "start": expected_at - window * 0.35,
+                           "end": expected_at + window * 0.65})
+            self._next_sound_event_id += 1
+        self._last_scheduled_strum = last_slot
+        return events
 
     @property
     def step(self):
@@ -225,7 +294,10 @@ class Practice:
         self.loop_since = None
         self.running_since = None
         self.last_beat = None
+        self._last_scheduled_strum = None
         self.complete = index >= length
+        if self.complete:
+            self.report_bpm = self.bpm
 
     def change_bpm(self, delta: int, now: float):
         """Change speed at the last tick time, preserving its beat and any click it emitted."""
@@ -269,6 +341,7 @@ class Practice:
         if self.position >= self._arrangement.total_beats:
             self.index = len(self._arrangement.steps) - 1
             self.complete = True
+            self.report_bpm = self.bpm
             self.running_since = None
             return None
         beat = floor(self.position)

@@ -1,7 +1,8 @@
-"""Check one strum at a time against the chords offered in single-chord practice."""
+"""Check strummed audio against the chord shown in the current practice mode."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+import time
 
 import numpy as np
 
@@ -18,6 +19,10 @@ CHORD_BINS = {chord: (sorted(notes), sorted(set(range(12)) - notes))
 WAITING = "等待刷弦"
 UNCERTAIN = "聲音未確認"
 MIC_UNAVAILABLE = "麥克風未開啟"
+STRUM_CAPTURE_SECONDS = 0.45
+MIN_SIGNAL_RMS = 0.0005
+MIN_STRUM_LEVEL = 0.0006
+MIN_STRUM_ATTACK = 0.0002
 
 
 class ChordSpectrum:
@@ -48,19 +53,23 @@ class ChordSpectrum:
 
     def classify(self, samples):
         centered = samples - samples.mean()
-        if np.sqrt(np.mean(centered ** 2)) < 0.002 or np.mean(np.abs(samples) > 0.98) > 0.015:
-            return None
+        if np.sqrt(np.mean(centered ** 2)) < MIN_SIGNAL_RMS:
+            return None, "收音音量太低"
+        if np.mean(np.abs(samples) > 0.98) > 0.015:
+            return None, "輸入音量過高或破音"
         spectrum = np.float32(np.abs(np.fft.rfft(centered * self.window, n=self.fft_size))[self.band])
         energy = np.linalg.norm(spectrum)
         peak = spectrum.max()
         if not energy:
-            return None
+            return None, "音高訊號太弱"
         fits = sorted((self.fit(spectrum, energy, peak, templates, bins) for templates, bins in self.tunings),
                       key=lambda fit: fit[0])
         error, chord = fits[0]
         if any(other is not None and other != chord and residual - error < 0.06 for residual, other in fits[1:]):
-            return None
-        return chord
+            return None, "和弦特徵太相近"
+        if chord is None:
+            return None, "和弦音不完整或雜音干擾"
+        return chord, None
 
     def fit(self, spectrum, energy, peak, templates, fundamental_bins):
         residual = spectrum.copy()
@@ -105,14 +114,14 @@ class StrumDetector:
 
     def __init__(self, sample_rate, block_size):
         self.block_size = block_size
-        self.blocks_per_strum = round(0.22 * sample_rate / block_size)
+        self.blocks_per_strum = round(STRUM_CAPTURE_SECONDS * sample_rate / block_size)
         self.reset()
 
     def reset(self):
         self.pending = []
         self.previous_level = 0.0
         self.previous_attack = 0.0
-        self.noise = 0.001
+        self.noise = 0.00015
 
     def feed(self, block):
         centered = block - block.mean()
@@ -120,8 +129,8 @@ class StrumDetector:
         differences = np.diff(block)
         attack = float(np.sqrt(np.mean(differences ** 2)))
         # A new stroke can add a transient while earlier strings are still ringing.
-        started = level > max(0.003, 3.5 * self.noise) and (
-            level > 1.65 * self.previous_level or attack > max(0.001, 1.42 * self.previous_attack)
+        started = level > max(MIN_STRUM_LEVEL, 3.0 * self.noise) and (
+            level > 1.65 * self.previous_level or attack > max(MIN_STRUM_ATTACK, 1.42 * self.previous_attack)
         )
         self.previous_level = level
         self.previous_attack = attack
@@ -137,14 +146,23 @@ class StrumDetector:
 
 
 class MicrophoneChordCheck:
-    def __init__(self):
+    def __init__(self, audio_sink=None):
+        self.audio_sink = audio_sink
         self.blocks = deque(maxlen=48)
         self.strums = deque(maxlen=2)
+        self.audio_history = deque(maxlen=200)
+        self.scheduled = deque()
+        self.scheduled_work = None
+        self.scheduled_results = []
+        self.input_level = 0.0
         self.stream = None
         self.worker = None
         self.analysis = None
         self.chord = None
         self.feedback = MIC_UNAVAILABLE
+        self.result_count = 0
+        self.last_match = None
+        self.last_reason = None
         self.remainder = np.empty(0, dtype=np.float32)
         try:
             import sounddevice as sd
@@ -164,18 +182,42 @@ class MicrophoneChordCheck:
             self.close()
 
     def receive(self, samples, frames, timing, status):
-        self.blocks.append(None if status.input_overflow else samples[:, 0].copy())
+        if status.input_overflow:
+            self.input_level = 0.0
+            self.blocks.append(None)
+            return
+        block = samples[:, 0].copy()
+        level = float(np.sqrt(np.mean(block * block)))
+        self.input_level = max(level, self.input_level * 0.88)
+        self.blocks.append(block)
+        end = time.perf_counter()
+        self.audio_history.append((end - len(block) / self.rate, block))
+        if self.audio_sink is not None:
+            self.audio_sink(block, end, self.rate)
+
+    def feedback_text(self):
+        level_db = 20 * np.log10(max(self.input_level, 1e-6))
+        level_percent = round(100 * max(0.0, min(1.0, (level_db + 60) / 40)))
+        reason = f"：{self.last_reason}" if self.last_reason else ""
+        return f"{self.feedback}{reason}（收音 {level_percent}%）"
+
+    def reset_for_chord(self, chord):
+        self.reset_scheduled()
+        self.chord = chord
+        self.blocks.clear()
+        if hasattr(self, "detector"):
+            self.detector.reset()
+        self.clear_analysis()
+        self.remainder = np.empty(0, dtype=np.float32)
+        self.feedback = WAITING if self.stream is not None and self.stream.active else MIC_UNAVAILABLE
+        self.last_match = None
+        self.last_reason = None
 
     def poll(self, chord):
         if self.stream is None or not self.stream.active:
             return MIC_UNAVAILABLE
         if self.chord != chord:
-            self.chord = chord
-            self.blocks.clear()
-            self.detector.reset()
-            self.clear_analysis()
-            self.remainder = np.empty(0, dtype=np.float32)
-            self.feedback = WAITING
+            self.reset_for_chord(chord)
         for _ in range(len(self.blocks)):
             block = self.blocks.popleft()
             if block is None:
@@ -183,6 +225,7 @@ class MicrophoneChordCheck:
                 self.clear_analysis()
                 self.remainder = np.empty(0, dtype=np.float32)
                 self.feedback = UNCERTAIN
+                self.last_reason = "音訊資料中斷"
                 continue
             size = self.detector.block_size
             samples = np.concatenate((self.remainder, block)) if self.remainder.size else block
@@ -193,18 +236,76 @@ class MicrophoneChordCheck:
                     self.strums.append(result)
             self.remainder = samples[end:]
         if self.analysis is not None and self.analysis.done():
-            heard = self.analysis.result()
+            heard, reason = self.analysis.result()
             self.analysis = None
             if heard == chord:
                 self.feedback = "聲音符合和弦"
+                self.last_match = True
+                self.last_reason = None
             elif heard is not None and CHORD_PITCH_CLASSES[heard] - CHORD_PITCH_CLASSES[chord]:
                 self.feedback = "聲音不符和弦"
+                self.last_match = False
+                self.last_reason = None
             else:
                 self.feedback = UNCERTAIN
+                self.last_match = None
+                self.last_reason = reason or "和弦特徵不明確"
+            self.result_count += 1
         if self.analysis is None and self.strums:
             samples = self.strums.popleft()
             self.analysis = self.worker.submit(self.classify, samples)
-        return self.feedback
+        return self.feedback_text()
+
+    def poll_scheduled(self, events=()):
+        """Judge exactly once per score target; free-play onset detection stays separate."""
+        self.scheduled.extend(events)
+        self.blocks.clear()
+        self.scheduled_results = []
+        if self.scheduled_work is not None and self.scheduled_work[1].done():
+            target, future = self.scheduled_work
+            try:
+                heard, reason = future.result()
+            except Exception:
+                heard, reason = None, "音訊分析失敗"
+            result = heard == target["chord"] if heard is not None else None
+            self.scheduled_results.append((target, result, reason))
+            self.feedback = ("聲音符合和弦" if result is True else
+                             "聲音不符和弦" if result is False else UNCERTAIN)
+            self.last_reason = reason
+            self.scheduled_work = None
+        now = time.perf_counter()
+        if self.scheduled_work is None and self.scheduled and now >= self.scheduled[0]["end"]:
+            target = self.scheduled.popleft()
+            if self.stream is None or not self.stream.active:
+                self.scheduled_results.append((target, None, MIC_UNAVAILABLE))
+            else:
+                pieces = []
+                for start, block in tuple(self.audio_history):
+                    lo = max(0, round((target["start"] - start) * self.rate))
+                    hi = min(len(block), round((target["end"] - start) * self.rate))
+                    if hi > lo:
+                        pieces.append(block[lo:hi])
+                samples = np.concatenate(pieces) if pieces else np.empty(0, dtype=np.float32)
+                expected = (target["end"] - target["start"]) * self.rate
+                if len(samples) < expected * 0.7:
+                    self.scheduled_results.append((target, None, "音訊資料中斷"))
+                elif np.sqrt(np.mean((samples - samples.mean()) ** 2)) < MIN_STRUM_LEVEL:
+                    self.scheduled_results.append((target, "missing", "未偵測到刷弦"))
+                else:
+                    self.scheduled_work = target, self.worker.submit(self.classify, samples)
+        return self.feedback_text()
+
+    @property
+    def scheduled_pending(self):
+        return bool(self.scheduled or self.scheduled_work)
+
+    def reset_scheduled(self):
+        self.scheduled.clear()
+        if self.scheduled_work is not None:
+            self.scheduled_work[1].cancel()
+        self.scheduled_work = None
+        self.scheduled_results = []
+        self.audio_history.clear()
 
     def classify(self, samples):
         return spectrum_for(self.rate, len(samples)).classify(samples)

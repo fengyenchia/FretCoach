@@ -2,9 +2,16 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
+import queue
+import shutil
+import subprocess
+import tempfile
 import time
+import wave
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from threading import Thread
 
@@ -14,13 +21,13 @@ import numpy as np
 
 from button_cursor import ButtonCursor, button_at
 from chord_audio import MicrophoneChordCheck
-from chorus import DEFAULT_BPM, MAX_BPM, MIN_BPM, PRACTICE_PRESETS, TRACKING_PAUSE_SECONDS, Practice
+from chorus import DEFAULT_BPM, MAX_BPM, MIN_BPM, PRACTICE_PRESETS, TITLE, TRACKING_PAUSE_SECONDS, Practice
 from finger_judgment import DEFAULT_DWELL, DEFAULT_WINDOW, WRONG_FRAMES_FOR_HINT, FingerState
 from fretcoach import CHORDS, FINGERS, FINGER_NAMES, Fretboard, contact_point, draw_number, fret_distance
 from fretboard_tracking import CORNER_NAMES, FretboardTracker, contour
 from practice_view import (
     ACCENT_BGR, CHORD_SHORTCUTS, FINGER_NUMBER, NEXT_FINGER_MARK_BGR,
-    SCOPE_LABELS, draw_strum_strings, render,
+    SCOPE_LABELS, draw_strum_strings, practice_report_image, render,
 )
 
 HERE = Path(__file__).parent
@@ -36,6 +43,188 @@ BPM_STEP = 5
 CAMERA_LOCAL_CONTRAST_BLEND = 0.65
 CAMERA_EDGE_STRENGTH = 0.40
 CAMERA_EDGE_THRESHOLD = 3
+# Positive values move microphone audio later relative to the video.
+AUDIO_SYNC_DELAY_SECONDS = 14.00
+
+
+class ScreenRecorder:
+    """Record the composed Demo and microphone, then mux them into an MP4."""
+
+    def __init__(self, fps=20):
+        self.fps = fps
+        self.writer = None
+        self.path = None
+        self.video_path = None
+        self.audio_path = None
+        self.audio_file = None
+        self.audio_rate = None
+        self.audio_samples = 0
+        self.audio_started = False
+        self.audio_blocks = queue.SimpleQueue()
+        self.next_frame_at = None
+        self.started_at = None
+        self.frames_written = 0
+        self.size = None
+        self.failed = False
+        self.closed = False
+        self.keep = False
+
+    def mark_complete(self):
+        """Keep this session's recording after a complete song report is saved."""
+        self.keep = True
+
+    def record_audio(self, block, end, rate):
+        # Called by the existing microphone callback. Disk writes stay on the video thread.
+        if not self.closed:
+            self.audio_blocks.put((block, end, rate))
+
+    def _silence(self, count):
+        while count > 0:
+            chunk = min(count, 65536)
+            self.audio_file.writeframesraw(bytes(chunk * 2))
+            self.audio_samples += chunk
+            count -= chunk
+
+    def _drain_audio(self):
+        while True:
+            try:
+                block, end, rate = self.audio_blocks.get_nowait()
+            except queue.Empty:
+                break
+            if self.audio_file is None:
+                self.audio_rate = rate
+                # Keep the intermediate WAV outside the project's output folder.
+                temp_dir = Path(tempfile.gettempdir())
+                self.audio_path = temp_dir / f"{self.path.stem}.wav"
+                self.audio_file = wave.open(str(self.audio_path), "wb")
+                self.audio_file.setnchannels(1)
+                self.audio_file.setsampwidth(2)
+                self.audio_file.setframerate(rate)
+            if rate != self.audio_rate:
+                continue  # The default input device is expected to retain its sample rate.
+            # Append callback blocks in their original order. Re-aligning each
+            # block to the UI clock can create gaps and a metallic/robotic sound
+            # when the camera loop runs at a different cadence.
+            if not self.audio_started:
+                # The microphone may start after the first video frame. Keep
+                # that real delay as leading silence so audio does not play early.
+                start = end - len(block) / rate
+                target = self.started_at + AUDIO_SYNC_DELAY_SECONDS
+                if end <= target:
+                    # The microphone may have collected audio while the first
+                    # camera frame was still being prepared. Discard it.
+                    continue
+                if start < target:
+                    block = block[min(len(block), round((target - start) * rate)):]
+                else:
+                    self._silence(round((start - target) * rate))
+                self.audio_started = True
+            if len(block):
+                pcm = np.asarray(np.clip(block, -1, 1) * 32767, dtype="<i2")
+                self.audio_file.writeframesraw(pcm.tobytes())
+                self.audio_samples += len(block)
+
+    def write(self, frame):
+        if self.failed or self.closed:
+            return
+        now = time.perf_counter()
+        height, width = frame.shape[:2]
+        if self.writer is None:
+            folder = HERE / "output" / "videos"
+            folder.mkdir(parents=True, exist_ok=True)
+            session_id = f"{datetime.now():%Y%m%d_%H%M%S_%f}"
+            stem = f"fretcoach_{session_id}"
+            self.session_id = session_id
+            self.path = folder / (stem + ".mp4")
+            for suffix, codec in ((".video.mp4", "mp4v"), (".video.avi", "MJPG")):
+                path = folder / (stem + suffix)
+                writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*codec), self.fps, (width, height))
+                if writer.isOpened():
+                    self.writer, self.video_path = writer, path
+                    self.size = (width, height)
+                    self.next_frame_at = now
+                    self.started_at = now
+                    print(f"畫面與麥克風錄影中：{self.path}")
+                    break
+                writer.release()
+            if self.writer is None:
+                self.failed = True
+                print("無法建立錄影檔；練習畫面仍可正常使用。")
+                return
+        if (width, height) != self.size:
+            frame = cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
+        # Duplicate the most recent screen if rendering runs below the video FPS.
+        # Cap a long stall so one frozen camera read cannot fill the recording.
+        count = min(60, max(0, int((now - self.next_frame_at) * self.fps) + 1))
+        for _ in range(count):
+            self.writer.write(frame)
+        self.frames_written += count
+        if count:
+            self.next_frame_at = now + 1 / self.fps if count == 60 else self.next_frame_at + count / self.fps
+        self._drain_audio()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        if self.writer is None:
+            return
+        self.writer.release()
+        self.writer = None
+        self._drain_audio()
+        if not self.keep:
+            for path in (self.video_path, self.audio_path):
+                if path is not None and path.is_file():
+                    path.unlink()
+            print("練習未完成，已刪除暫存錄影。")
+            return
+        if self.audio_file is None:
+            if self.video_path.suffix == ".mp4":
+                self.video_path.replace(self.path)
+                saved = self.path
+            else:
+                saved = self.video_path  # Preserve the AVI container if MP4 encoding was unavailable.
+            print(f"沒有麥克風收音，影片未包含音軌：{saved}")
+            return
+        self._silence(max(0, round(self.frames_written * self.audio_rate / self.fps) - self.audio_samples))
+        self.audio_file.close()
+        self.audio_file = None
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            if self.audio_path.is_file():
+                self.audio_path.unlink()
+            print(f"找不到 FFmpeg；只保留無聲影片：{self.video_path}")
+            return
+        command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-n", "-i", str(self.video_path),
+                   "-i", str(self.audio_path), "-map", "0:v:0", "-map", "1:a:0",
+                   "-c:v", "copy" if self.video_path.suffix == ".mp4" else "libx264",
+                   "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(self.path)]
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode != 0 or not self.path.is_file() or self.path.stat().st_size == 0:
+            if self.audio_path.is_file():
+                self.audio_path.unlink()
+            print(f"影音合併失敗；只保留無聲影片：{self.video_path}；{result.stderr.strip()}")
+            return
+        self.video_path.unlink()
+        self.audio_path.unlink()
+        print(f"影音錄影已儲存：{self.path}")
+
+
+def save_practice_report(practice, session_id=None):
+    output_dir = HERE / "output/images"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now()
+    session_id = session_id or f"{timestamp:%Y%m%d_%H%M%S_%f}"
+    filename = f"fretcoach_{session_id}.png"
+    report = practice_report_image(
+        TITLE, SCOPE_LABELS[practice.scope], timestamp,
+        practice.report_bpm or practice.bpm,
+        practice.report, practice.sound_report, practice.report_details,
+    )
+    path = output_dir / filename
+    if not cv2.imwrite(str(path), report):
+        raise OSError(f"無法儲存練習報告：{path}")
+    return path
 
 
 def enhance_camera_frame(frame, clahe):
@@ -122,7 +311,7 @@ def read_key(delay):
 
 def show_frame(frame, chord, practice, feedback, calibrating=False, *,
                show_points=False, menu_open=False, selected_preset=None, cursor=None, sound_feedback=None,
-               metronome_enabled=True):
+               metronome_enabled=True, recorder=None):
     _, _, w, h = cv2.getWindowImageRect(WINDOW)
     image, camera_rect, controls = render(
         frame, chord, practice, feedback, (w, h), calibrating=calibrating,
@@ -137,12 +326,14 @@ def show_frame(frame, chord, practice, feedback, calibrating=False, *,
         if practice.bpm >= MAX_BPM:
             controls.pop("tempo_up", None)
     cv2.imshow(WINDOW, image)
+    if recorder is not None:
+        recorder.write(image)
     if cursor is not None:
         cursor.update(controls)
     return camera_rect, controls
 
 
-def calibrate(frame, chord, practice, cursor=None) -> dict | None:
+def calibrate(frame, chord, practice, cursor=None, recorder=None) -> dict | None:
     pts = []
     names = ("第 6 弦和琴枕的交點", "第 1 弦和琴枕的交點",
              "第 6 弦和第 5 格品絲的交點", "第 1 弦和第 5 格品絲的交點")
@@ -175,7 +366,8 @@ def calibrate(frame, chord, practice, cursor=None) -> dict | None:
             if hover is not None:
                 draw_calibration_zoom(image, frame, hover)
             hint = f"校正 {len(pts) + 1}/4　請點{names[len(pts)]}"
-            camera_rect, _ = show_frame(image, chord, practice, hint, calibrating=True, cursor=cursor)
+            camera_rect, _ = show_frame(image, chord, practice, hint, calibrating=True,
+                                        cursor=cursor, recorder=recorder)
             key = read_key(20)
             if key == "c":
                 return None
@@ -287,11 +479,15 @@ def run(a, geometry_worker):
     cursor = ButtonCursor(WINDOW) if cv2.currentUIFramework() == "WIN32" else None
     controls = {}
     rendered_at = t0
+    recorder = ScreenRecorder()
+    atexit.register(recorder.close)
 
     def apply_preset(preset):
         nonlocal practice, chord, paused_for_tracking
         paused_for_tracking = False
         song_practice.reset_tracking_observation()
+        if microphone is not None:
+            microphone.reset_for_chord(chord)
         if preset.chord is not None:
             practice, chord = None, preset.chord
         else:
@@ -335,11 +531,8 @@ def run(a, geometry_worker):
         ok, camera_frame = cap.read()
         if not ok:
             break
-        if practice is None and microphone is None:
-            microphone = MicrophoneChordCheck()
-        elif practice is not None and microphone is not None:
-            microphone.close()
-            microphone = None
+        if microphone is None:
+            microphone = MicrophoneChordCheck(audio_sink=recorder.record_audio)
         now = time.perf_counter()
         ts_ms = int((now - t0) * 1000)
         h, w = camera_frame.shape[:2]
@@ -383,6 +576,7 @@ def run(a, geometry_worker):
                 chord = practice.step.chord
                 for state in states.values():
                     state.reset()
+        # Every practice mode displays the same enhanced camera frame used by fretboard tracking.
         frame = cv2.flip(enhanced_frame, 1) if mirror else enhanced_frame.copy()
         view_hand = hand
         if mirror:
@@ -472,12 +666,30 @@ def run(a, geometry_worker):
             cv2.addWeighted(frame, 1 - FINGER_MARK_OPACITY, markers, FINGER_MARK_OPACITY, 0, dst=frame)
         lat.append((time.perf_counter() - tic) * 1000)
 
+        if practice is None:
+            sound_feedback = microphone.poll(chord)
+        else:
+            targets = practice.schedule_strums(now)
+            sound_feedback = microphone.poll_scheduled(targets)
+            for target, result, reason in microphone.scheduled_results:
+                practice.record_sound_result(result, reason, index=target["index"])
+        if (practice is not None and practice.complete and not microphone.scheduled_pending
+                and practice.report_saved_path is None):
+            try:
+                practice.report_saved_path = str(save_practice_report(practice, recorder.session_id))
+                recorder.mark_complete()
+                print(f"練習結果已儲存：{practice.report_saved_path}")
+            except OSError as exc:
+                practice.report_saved_path = ""
+                print(f"練習結果儲存失敗：{exc}")
+
         _, controls = show_frame(
             frame, chord, practice, msg, show_points=show_points,
             menu_open=menu_open, cursor=cursor,
             selected_preset=active_preset(practice, chord),
-            sound_feedback=microphone.poll(chord) if microphone is not None else None,
+            sound_feedback=sound_feedback,
             metronome_enabled=metronome_enabled,
+            recorder=recorder,
         )
         if practice is not None and (practice.playing or paused_for_tracking):
             practice.record_tracking(board is not None, now)
@@ -500,7 +712,7 @@ def run(a, geometry_worker):
             if practice is not None and practice.running_since is not None:
                 practice.toggle_play(time.perf_counter())
             calibration_frame = cv2.flip(enhanced_frame, 1) if mirror else enhanced_frame
-            c = calibrate(calibration_frame, chord, practice, cursor)
+            c = calibrate(calibration_frame, chord, practice, cursor, recorder)
             if not window_open():
                 break
             cv2.setMouseCallback(WINDOW, on_practice_mouse)
@@ -517,11 +729,21 @@ def run(a, geometry_worker):
                     tracker = None
                     calibration_hint = f"校正未成功：{exc}"
         if practice is not None and key == " ":
-            if practice.mode == "manual":
-                if practice.complete:
-                    practice.reset()
-                else:
-                    practice.move(1)
+            if practice.complete:
+                practice.reset()
+                chord = practice.step.chord
+                paused_for_tracking = False
+                lost_since = None
+                for state in states.values():
+                    state.reset()
+                if microphone is not None:
+                    microphone.reset_for_chord(chord)
+                if practice.mode == "slow" and board is None:
+                    paused_for_tracking = True
+                elif practice.mode == "slow":
+                    practice.toggle_play(time.perf_counter())
+            elif practice.mode == "manual":
+                practice.move(1)
             elif paused_for_tracking:
                 # Space during a tracking pause leaves playback paused after recovery.
                 paused_for_tracking = False
@@ -546,6 +768,7 @@ def run(a, geometry_worker):
     if cursor is not None:
         cursor.close()
     cv2.destroyAllWindows()
+    recorder.close()
     if not hits["frames"]:
         raise SystemExit(camera_error)
     lat = np.array(lat[5:] or lat)  # skip warm-up frames

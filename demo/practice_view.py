@@ -445,32 +445,217 @@ def footer(panel_width, pixel_size, lyric, feedback, show_points, finger_guide, 
     return draw.bgra()
 
 
-REPORT_SIZE = (740, 286)
+REPORT_SIZE = (760, 296)
+REPORT_PALETTE = {
+    "background": "#F4F3ED",
+    "surface": "#FFFFFF",
+    "surface_alt": "#F0F1EC",
+    "tile_neutral": "#F2F3EF",
+    "tile_correct": "#E8F5EE",
+    "tile_wrong": "#FCEAEC",
+    "border": "#D8DED9",
+    "text": "#263238",
+    "muted": "#5E6A70",
+    "track": "#E1E6E2",
+    "correct": "#27815F",
+    "wrong": "#D34E5C",
+    "unknown": "#687B84",
+}
+REPORT_COLORS = {key: REPORT_PALETTE[key] for key in ("correct", "wrong", "unknown")}
 
 
 @lru_cache(maxsize=16)
-def practice_report(summary, pixel_size):
+def practice_report(summary, sound_summary, bpm, pixel_size):
     draw = PanelDraw(REPORT_SIZE, pixel_size)
-    draw.rounded_rectangle((0, 0, 739, 285), radius=22, fill="#151F25")
+    palette = REPORT_PALETTE
+    draw.rounded_rectangle((0, 0, 759, 295), radius=22, fill=palette["surface"])
     correct, wrong, unjudged, losses, longest = summary
-    total = correct + wrong + unjudged
-    text(draw, 36, 44, "練習報告", size=33, bold=False)
-    entries = (("正確", correct, "#77DBB6"), ("按錯", wrong, "#FF8C95"), ("無法判斷", unjudged, "#8A9AA4"))
-    edge = 36
-    count_so_far = 0
+    text(draw, 36, 38, f"練習摘要　·　{bpm} BPM", size=29, color=palette["text"], bold=False)
+    entries = (("正確", correct, REPORT_COLORS["correct"]),
+               ("按錯", wrong, REPORT_COLORS["wrong"]),
+               ("無法判斷", unjudged, REPORT_COLORS["unknown"]))
+    bar_left, bar_right = 36, 724
+    bar_width = bar_right - bar_left
+
+    def draw_result_bar(y, counts):
+        total_count = sum(counts)
+        draw.rounded_rectangle((bar_left, y, bar_right, y + 16), radius=2,
+                               fill=palette["track"])
+        if not total_count:
+            return
+        edge = bar_left
+        cumulative = 0
+        for index, (count, color) in enumerate(zip(counts, REPORT_COLORS.values())):
+            cumulative += count
+            next_edge = bar_right if index == len(counts) - 1 else bar_left + round(
+                bar_width * cumulative / total_count)
+            if count:
+                draw.rounded_rectangle((edge, y, next_edge, y + 16), radius=2, fill=color)
+            edge = next_edge
+
+    draw_result_bar(66, (correct, wrong, unjudged))
     for index, (label, count, color) in enumerate(entries):
-        count_so_far += count
-        next_edge = 36 + round(668 * count_so_far / total)
-        if next_edge > edge:
-            draw.rounded_rectangle((edge, 78, next_edge - 1, 105), radius=1, fill=color)
-        edge = next_edge
-        x = 36 + index * 223
-        draw.ellipse((x, 124, x + 12, 136), fill=color)
-        text(draw, x + 22, 130, f"{label} {count} 個", size=24, color=color if label == "按錯" else INK, bold=False)
-    text(draw, 36, 162, "以每次和弦最後一次穩定的指位判定為準", size=21, color=SOFT, bold=False)
-    draw.line((36, 188, 704, 188), width=1, fill=SOFT)
-    text(draw, 36, 221, f"琴頸追蹤中斷 {losses} 次", size=26, bold=False)
-    text(draw, 382, 221, f"最久中斷 {longest:.2f} 秒" if losses else "最久中斷 —", size=26, bold=False)
+        x = 36 + index * 228
+        draw.ellipse((x, 104, x + 10, 114), fill=color)
+        text(draw, x + 20, 109, f"{label} {count} 個", size=20, color=palette["text"], bold=False)
+
+    audio_correct, audio_wrong, audio_unknown, audio_missing, audio_total = sound_summary
+    text(draw, 36, 137, f"刷弦聲音　共 {audio_total} 次", size=17,
+         color=palette["muted"], bold=False)
+    draw_result_bar(145, (audio_correct, audio_wrong, audio_unknown + audio_missing))
+    sound_entries = (("相符", audio_correct, REPORT_COLORS["correct"]),
+                     ("不符", audio_wrong, REPORT_COLORS["wrong"]),
+                     ("未確認／未刷", audio_unknown + audio_missing, REPORT_COLORS["unknown"]))
+    for index, (label, count, color) in enumerate(sound_entries):
+        x = 36 + index * 228
+        draw.ellipse((x, 178, x + 10, 188), fill=color)
+        text(draw, x + 20, 183, f"{label} {count} 次", size=18,
+             color=palette["text"], bold=False)
+    draw.line((36, 204, 724, 204), width=1, fill=palette["border"])
+    text(draw, 36, 234, f"琴頸追蹤中斷 {losses} 次", size=20, color=palette["text"], bold=False)
+    text(draw, 366, 234, f"最久 {longest:.2f} 秒" if losses else "最久 —", size=20,
+         color=palette["text"], bold=False)
+    text(draw, 36, 278, "未確認原因會列在逐段報告：音量低、破音或和弦音不明確",
+         size=14, color=palette["muted"], bold=False)
+    return draw.bgra()
+
+
+def practice_report_image(title, scope, timestamp, bpm, summary, sound_summary, details):
+    width = 1440
+    padding = 56
+    card_width = width - 2 * padding
+    tile_columns = 8
+    tile_gap = 8
+    tile_height = 72
+    tile_width = (card_width - 36 - tile_gap * (tile_columns - 1)) // tile_columns
+    groups = {}
+    for detail in details:
+        groups.setdefault(detail[2], []).append(detail)
+
+    group_heights = []
+    for items in groups.values():
+        rows = ceil(len(items) / tile_columns)
+        group_heights.append(56 + rows * (tile_height + tile_gap) + 12)
+    content_top = 190
+    summary_height = 292
+    height = content_top + sum(group_heights) + max(0, len(group_heights) - 1) * 14
+    height += 28 + summary_height + 48
+    draw = PanelDraw((width, height), (width, height))
+    palette = REPORT_PALETTE
+    draw.rounded_rectangle((0, 0, width, height), radius=0, fill=palette["background"])
+    draw.rounded_rectangle((0, 0, width, 164), radius=0, fill=palette["surface"])
+    text(draw, padding, 55, "練習成果", size=38, color=palette["text"], bold=False)
+    text(draw, padding, 111,
+         f"{title}　·　{scope}　·　{bpm} BPM　·　共 {len(details)} 段和弦", size=22,
+         color=palette["muted"], bold=False)
+    text(draw, width - padding, 55, timestamp.strftime("%Y/%m/%d　%H:%M"), size=18,
+         color=palette["muted"], anchor="rm", bold=False)
+    text(draw, padding, 145, "指位　按對／按錯／未判斷　　聲音　相符／不符／未確認　　— 未偵測",
+         size=15, color=palette["muted"], bold=False)
+
+    colors = REPORT_COLORS
+    y = content_top
+    for chord, items in groups.items():
+        rows = ceil(len(items) / tile_columns)
+        card_height = 56 + rows * (tile_height + tile_gap) + 12
+        draw.rounded_rectangle((padding, y, width - padding, y + card_height), radius=14,
+                               fill=palette["surface"], outline=palette["border"], width=1)
+        draw.rounded_rectangle((padding, y, padding + 6, y + card_height), radius=3,
+                               fill=ACCENT)
+        text(draw, padding + 22, y + 30, chord, size=25, color=palette["text"], bold=False)
+        text(draw, padding + 96, y + 30, f"{len(items)} 段", size=15, color=palette["muted"], bold=False)
+        tile_x = padding + 18
+        tile_y = y + 48
+        for index, (bar, beat, _, finger_result, sound_results, sound_reasons) in enumerate(items):
+            column, row = index % tile_columns, index // tile_columns
+            x = tile_x + column * (tile_width + tile_gap)
+            top = tile_y + row * (tile_height + tile_gap)
+            finger_color = colors["unknown"] if finger_result is None else (
+                colors["correct"] if finger_result else colors["wrong"])
+            finger_fill = (palette["tile_neutral"] if finger_result is None else
+                           palette["tile_correct"] if finger_result else palette["tile_wrong"])
+            draw.rounded_rectangle((x, top, x + tile_width, top + tile_height), radius=9,
+                                   fill=finger_fill, outline=palette["border"], width=1)
+            text(draw, x + 9, top + 15, f"第 {bar} 小節・{beat} 拍", size=12,
+                 color=palette["muted"], bold=False)
+            finger_label = "指位：未判斷" if finger_result is None else (
+                "指位：按對" if finger_result else "指位：按錯")
+            text(draw, x + 9, top + 37, finger_label, size=14, color=finger_color, bold=False)
+            sound_counts = (sum(value is True for value in sound_results),
+                            sum(value is False for value in sound_results),
+                            sum(value is None for value in sound_results))
+            if sound_results:
+                sound_label = f"聲音 相{sound_counts[0]} 不{sound_counts[1]} 未{sound_counts[2]} 漏{sound_results.count('missing')}"
+                sound_color = colors["wrong"] if sound_counts[1] else (
+                    colors["unknown"] if sound_counts[2] or "missing" in sound_results else colors["correct"])
+                reason = next((value for value in sound_reasons if value), None)
+                if reason:
+                    short_reason = {
+                        "收音音量太低": "音量低",
+                        "輸入音量過高或破音": "破音",
+                        "音高訊號太弱": "音高弱",
+                        "和弦特徵太相近": "和弦相近",
+                        "和弦音不完整或雜音干擾": "音不全／雜音",
+                        "音訊資料中斷": "收音中斷",
+                    }.get(reason, "音不明")
+                    sound_label += f"・{short_reason}"
+            else:
+                sound_label, sound_color = "聲音 —", colors["unknown"]
+            sound_size = fit_font_size(sound_label, 11, tile_width - 18, bold=False)
+            text(draw, x + 9, top + 58, sound_label, size=sound_size,
+                 color=sound_color, bold=False)
+        y += card_height + 14
+
+    summary_y = y + 8
+    draw.rounded_rectangle((padding, summary_y, width - padding, summary_y + summary_height), radius=16,
+                           fill=palette["surface"])
+    text(draw, padding + 24, summary_y + 34, "整體摘要", size=25, color=palette["text"], bold=False)
+    correct, wrong, unjudged, losses, longest = summary
+    audio_correct, audio_wrong, audio_unknown, audio_missing, audio_total = sound_summary
+    entries = (
+        ("指位判定", (f"按對 {correct}", f"按錯 {wrong}", f"未判斷 {unjudged}"),
+         (correct, wrong, unjudged), (colors["correct"], colors["wrong"], colors["unknown"])),
+        ("刷弦聲音", (f"相符 {audio_correct}", f"不符 {audio_wrong}", f"未確認 {audio_unknown}／未刷 {audio_missing}"),
+         (audio_correct, audio_wrong, audio_unknown + audio_missing), (colors["correct"], colors["wrong"], colors["unknown"])),
+    )
+    card_y = summary_y + 56
+    metric_width = 408
+    metric_gap = 18
+    for index, (label, values, counts, bar_colors) in enumerate(entries):
+        x = padding + 20 + index * (metric_width + metric_gap)
+        draw.rounded_rectangle((x, card_y, x + metric_width, card_y + 151), radius=12,
+                               fill=palette["surface_alt"])
+        text(draw, x + 16, card_y + 27, label, size=18, color=palette["text"], bold=False)
+        text(draw, x + 16, card_y + 58, "　 ·　".join(values), size=13,
+             color=palette["text"], bold=False)
+        total = sum(counts)
+        bar_x, bar_y, bar_width, bar_height = x + 16, card_y + 88, metric_width - 32, 14
+        draw.rounded_rectangle((bar_x, bar_y, bar_x + bar_width, bar_y + bar_height), radius=5,
+                               fill=palette["track"])
+        if total:
+            edge = bar_x
+            for count, color in zip(counts, bar_colors):
+                segment_width = round(bar_width * count / total)
+                if segment_width:
+                    draw.rounded_rectangle((edge, bar_y, edge + segment_width, bar_y + bar_height),
+                                           radius=4, fill=color)
+                    edge += segment_width
+        text(draw, x + 16, card_y + 126, f"共 {total} 次判定", size=13,
+             color=palette["muted"], bold=False)
+    tracking_x = padding + 20 + 2 * (metric_width + metric_gap)
+    draw.rounded_rectangle((tracking_x, card_y, tracking_x + metric_width, card_y + 151), radius=12,
+                           fill=palette["surface_alt"])
+    text(draw, tracking_x + 16, card_y + 27, "琴頸追蹤", size=18,
+         color=palette["text"], bold=False)
+    text(draw, tracking_x + 16, card_y + 73, f"中斷 {losses} 次", size=22,
+         color=palette["text"], bold=False)
+    text(draw, tracking_x + 16, card_y + 112,
+         f"最久 {longest:.2f} 秒" if losses else "最久 —", size=16,
+         color=palette["muted"], bold=False)
+    note_y = summary_y + summary_height - 18
+    text(draw, padding + 24, note_y,
+         f"指位依每段最後一次穩定判定。聲音依刷法拍點判定（共 {audio_total} 次）；灰色包含未確認與未刷。",
+         size=13, color=palette["muted"], bold=False)
     return draw.bgra()
 
 
@@ -563,7 +748,10 @@ def render(frame, chord, practice, feedback, window_size, calibrating=False, *,
             for name, rect in buttons.items():
                 controls[name] = map_control(rect, (panel_width, HEADER_HEIGHT), header_placement)
             if practice.complete:
-                report = practice_report(practice.report, panel_pixels(*REPORT_SIZE))
+                report = practice_report(
+                    practice.report, practice.sound_report, practice.report_bpm or practice.bpm,
+                    panel_pixels(*REPORT_SIZE),
+                )
                 place_image(report, screen[top_h + shortcut_h + round(24 * scale):-bottom_h])
         if menu_open:
             menu_layout = MENU_WIDTH, 2 * MENU_PADDING + MENU_ROW_HEIGHT * len(PRACTICE_PRESETS)
