@@ -7,6 +7,7 @@ import json
 import queue
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import wave
@@ -36,7 +37,7 @@ CHORD_KEYS = dict(CHORD_SHORTCUTS)
 RED, GREY, WHITE = (60, 60, 230), (170, 170, 170), (255, 255, 255)
 RAW_TIP_BLUE = (255, 180, 111)
 FINGER_MARK_OPACITY = 0.50
-TARGET_RADIUS = 8
+TARGET_RADIUS = 24
 WINDOW = "FretCoach"
 EXIT_KEY = "\x1b"
 BPM_STEP = 5
@@ -245,7 +246,12 @@ def enhance_camera_frame(frame, clahe):
 
 
 def play_click(accent):
-    import winsound
+    try:
+        import winsound
+    except ImportError:  # macOS: winsound is Windows-only, use the system sounds instead.
+        sound = "/System/Library/Sounds/Tink.aiff" if accent else "/System/Library/Sounds/Pop.aiff"
+        subprocess.run(["afplay", sound], check=False)
+        return
 
     try:
         winsound.Beep(1240 if accent else 840, 38)
@@ -309,10 +315,40 @@ def read_key(delay):
     return chr(cv2.waitKey(delay) & 0xFF).lower()
 
 
+_MAC_SCREEN_SIZE = "unset"
+MAC_TITLE_BAR = 28
+
+
+def mac_screen_size():
+    """macOS: OpenCV's fullscreen is unreliable on macOS, so size the window to the usable screen area."""
+    global _MAC_SCREEN_SIZE
+    if _MAC_SCREEN_SIZE == "unset":
+        _MAC_SCREEN_SIZE = None
+        if sys.platform == "darwin":
+            script = ('ObjC.import("AppKit"); var v = $.NSScreen.mainScreen.visibleFrame;'
+                      '[v.size.width, v.size.height].join(",")')
+            try:
+                out = subprocess.run(["osascript", "-l", "JavaScript", "-e", script],
+                                     capture_output=True, text=True, timeout=5).stdout
+                w, h = (int(float(v)) for v in out.split(","))
+                _MAC_SCREEN_SIZE = (w, h - MAC_TITLE_BAR)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+    return _MAC_SCREEN_SIZE
+
+
+def window_size():
+    screen = mac_screen_size()
+    if screen is not None:
+        return screen
+    _, _, w, h = cv2.getWindowImageRect(WINDOW)
+    return w, h
+
+
 def show_frame(frame, chord, practice, feedback, calibrating=False, *,
                show_points=False, menu_open=False, selected_preset=None, cursor=None, sound_feedback=None,
                metronome_enabled=True, recorder=None):
-    _, _, w, h = cv2.getWindowImageRect(WINDOW)
+    w, h = window_size()
     image, camera_rect, controls = render(
         frame, chord, practice, feedback, (w, h), calibrating=calibrating,
         show_points=show_points, menu_open=menu_open, selected_preset=selected_preset, sound_feedback=sound_feedback,
@@ -361,8 +397,8 @@ def calibrate(frame, chord, practice, cursor=None, recorder=None) -> dict | None
             image = frame.copy()
             for i, (px, py) in enumerate(pts, start=1):
                 x, y = round(px), round(py)
-                cv2.circle(image, (x, y), 3, ACCENT_BGR, 1, cv2.LINE_AA)
-                draw_number(image, i, (x + 12, y - 9), 0.52, ACCENT_BGR, bold=False)
+                cv2.circle(image, (x, y), 5, ACCENT_BGR, 2, cv2.LINE_AA)
+                draw_number(image, i, (x + 18, y - 14), 0.8, ACCENT_BGR, bold=False)
             if hover is not None:
                 draw_calibration_zoom(image, frame, hover)
             hint = f"校正 {len(pts) + 1}/4　請點{names[len(pts)]}"
@@ -385,7 +421,7 @@ def calibrate(frame, chord, practice, cursor=None, recorder=None) -> dict | None
 def draw_calibration_zoom(image, source, point):
     """Show the original pixels around the cursor beside the calibration point."""
     height, width = source.shape[:2]
-    size = min(92, width, height)
+    size = min(130, width, height)
     x, y = map(round, point)
     left = max(0, min(width - size, x + 18 if x + 18 + size <= width else x - size - 18))
     top = max(0, min(height - size, y - size // 2))
@@ -407,11 +443,11 @@ def draw_contact_pair(image, tip, contact, number):
     corrected = tuple(round(float(x)) for x in contact)
     black = (0, 0, 0)
     cv2.line(image, raw, corrected, WHITE, 1, cv2.LINE_AA)
-    cv2.circle(image, raw, 6, black, 3, cv2.LINE_AA)
-    cv2.circle(image, raw, 6, RAW_TIP_BLUE, 1, cv2.LINE_AA)
-    cv2.circle(image, corrected, 4, black, -1, cv2.LINE_AA)
-    cv2.circle(image, corrected, 2, ACCENT_BGR, -1, cv2.LINE_AA)
-    draw_number(image, number, (raw[0] + 14, raw[1] - 10), 0.46, WHITE)
+    cv2.circle(image, raw, 12, black, 5, cv2.LINE_AA)
+    cv2.circle(image, raw, 12, RAW_TIP_BLUE, 2, cv2.LINE_AA)
+    cv2.circle(image, corrected, 8, black, -1, cv2.LINE_AA)
+    cv2.circle(image, corrected, 5, ACCENT_BGR, -1, cv2.LINE_AA)
+    draw_number(image, number, (raw[0] + 24, raw[1] - 18), 0.8, WHITE)
 
 
 def target_world(board: Fretboard, string: int, fret: int, *, cell_position=0.7):
@@ -423,8 +459,8 @@ def target_world(board: Fretboard, string: int, fret: int, *, cell_position=0.7)
 
 def draw_finger_target(markers, point, finger, color):
     cv2.circle(markers, point, TARGET_RADIUS, (0, 0, 0), -1, cv2.LINE_AA)
-    cv2.circle(markers, point, TARGET_RADIUS, color, 1, cv2.LINE_AA)
-    draw_number(markers, FINGER_NUMBER[finger], point, 0.43, color, bold=False, outline=False)
+    cv2.circle(markers, point, TARGET_RADIUS, color, 3, cv2.LINE_AA)
+    draw_number(markers, FINGER_NUMBER[finger], point, 1.3, color, bold=False, outline=False)
 
 
 def draw_fingering_preview(markers, board, current_chord, next_chord):
@@ -447,10 +483,52 @@ def active_preset(practice, chord):
     return None
 
 
+def list_mac_cameras():
+    """Camera names in AVFoundation order (may not match OpenCV's indexes)."""
+    if sys.platform != "darwin" or shutil.which("ffmpeg") is None:
+        return []
+    out = subprocess.run(["ffmpeg", "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+                         capture_output=True, text=True, timeout=10).stderr
+    names, in_video = [], False
+    for line in out.splitlines():
+        if "video devices" in line:
+            in_video = True
+        elif "audio devices" in line:
+            break
+        elif in_video and "] [" in line:
+            name = line.split("] [", 1)[1].split("] ", 1)[1]
+            if not name.startswith("Capture screen"):
+                names.append(name)
+    return names
+
+
+def resolve_camera(choice):
+    """--camera: an index, a name fragment, or 'auto' (prefer an iPhone via Continuity Camera)."""
+    if choice.isdigit():
+        return int(choice)
+    names = list_mac_cameras()
+    if choice == "auto":
+        # Continuity Camera is listed under the phone's own name, so prefer any non-built-in, non-desk-view camera.
+        def is_phone(name):
+            lower = name.lower()
+            return "iphone" in lower or not any(k in lower for k in ("macbook", "facetime", "桌上視角", "desk view"))
+        matches = [i for i, name in enumerate(names) if is_phone(name)]
+    else:
+        matches = [i for i, name in enumerate(names) if choice.lower() in name.lower()]
+    if matches:
+        index = matches[0]
+        print(f"使用相機 [{index}] {names[index]}")
+        return index
+    if choice != "auto":
+        raise SystemExit(f"找不到名稱包含「{choice}」的相機。目前可用：{names}")
+    print(f"沒有偵測到 iPhone，改用相機 [0] {names[0] if names else ''}")
+    return 0
+
+
 def run(a, geometry_worker):
     if not MODEL.is_file():
         raise SystemExit(f"Missing hand tracking model: {MODEL}. Download it using demo/README.md.")
-    cap = cv2.VideoCapture(0)
+    cap = cv2.VideoCapture(resolve_camera(a.camera))
     camera_error = "Cannot read the default camera."
     if not cap.isOpened():
         cap.release()
@@ -473,9 +551,14 @@ def run(a, geometry_worker):
     paused_for_tracking = False
     metronome_enabled = not a.mute
     t0, lat, hits = time.perf_counter(), [], {"frames": 0, "board": 0, "hand": 0, "all_ok": 0}
-    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WINDOW, 1040, 704)
-    cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+    if mac_screen_size() is not None:
+        # macOS: the window takes the rendered image's exact size, so nothing is letterboxed.
+        cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
+        cv2.moveWindow(WINDOW, 0, 0)
+    else:
+        cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(WINDOW, 1040, 704)
+        cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
     cursor = ButtonCursor(WINDOW) if cv2.currentUIFramework() == "WIN32" else None
     controls = {}
     rendered_at = t0
@@ -646,13 +729,13 @@ def run(a, geometry_worker):
                 if markers is not None and not show_points:
                     p = tuple(map(int, board.to_image([(smooth_u, smooth_v)])[0]))
                     if correct:
-                        cv2.circle(markers, targets[finger], TARGET_RADIUS, ACCENT_BGR, 2, cv2.LINE_AA)
-                        cv2.circle(markers, p, 3, ACCENT_BGR, -1, cv2.LINE_AA)
+                        cv2.circle(markers, targets[finger], TARGET_RADIUS, ACCENT_BGR, 6, cv2.LINE_AA)
+                        cv2.circle(markers, p, 9, ACCENT_BGR, -1, cv2.LINE_AA)
                     elif show_error:
-                        cv2.drawMarker(markers, p, RED, cv2.MARKER_TILTED_CROSS, 12, 2, cv2.LINE_AA)
-                        cv2.arrowedLine(markers, p, targets[finger], RED, 1, cv2.LINE_AA, tipLength=0.22)
+                        cv2.drawMarker(markers, p, RED, cv2.MARKER_TILTED_CROSS, 36, 6, cv2.LINE_AA)
+                        cv2.arrowedLine(markers, p, targets[finger], RED, 3, cv2.LINE_AA, tipLength=0.22)
                     else:
-                        cv2.circle(markers, p, 4, GREY, -1, cv2.LINE_AA)
+                        cv2.circle(markers, p, 12, GREY, -1, cv2.LINE_AA)
                 if show_error and first_err is None:
                     first_err = f"{FINGER_NAMES[finger]}移到第 {want_s} 弦、第 {want_f} 格"
             hits["all_ok"] += all_ok
@@ -786,6 +869,9 @@ if __name__ == "__main__":
                     help="chorus strum pattern: one downstroke per beat (default) or down/up pattern")
     ap.add_argument("--bpm", type=int, default=DEFAULT_BPM,
                     help=f"initial practice tempo, {MIN_BPM}-{MAX_BPM} (default: {DEFAULT_BPM})")
+    ap.add_argument("--camera", default="0",
+                    help="camera index (default 0), a name fragment, or 'auto' to prefer an iPhone; "
+                         "on macOS, name matching may pick the wrong index, so pass the index if it does")
     ap.add_argument("--mute", action="store_true", help="keep the visual beat and mute the metronome")
     ap.add_argument("--k", type=float, default=0.0, help="contact-point correction (default: 0, off)")
     ap.add_argument("--show-points", action="store_true", help="compare raw fingertips and corrected contact points")

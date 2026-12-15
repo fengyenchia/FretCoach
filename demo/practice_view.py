@@ -16,6 +16,8 @@ HEADER_HEIGHT = 220
 CALIBRATION_HEIGHT = 58
 FOOTER_HEIGHT = 112
 FULLSCREEN_LAYOUT_HEIGHT = 1100
+# Enlarge every panel, button and label together (1.0 = original size).
+UI_SCALE = 1.3
 PANEL_PADDING = 40
 HEADER_TOP_PADDING = 16
 TEXT_STROKE = 1
@@ -665,7 +667,7 @@ def render(frame, chord, practice, feedback, window_size, calibrating=False, *,
     width, height = window_size
     if width < 3 or height < 3:
         width, height = WIDTH, FULLSCREEN_LAYOUT_HEIGHT
-    scale = min(width / WIDTH, height / FULLSCREEN_LAYOUT_HEIGHT)
+    scale = min(width / WIDTH, height / FULLSCREEN_LAYOUT_HEIGHT) * UI_SCALE
     panel_width = max(WIDTH, min(1600, int(width * 0.94 / scale)))
 
     def panel_pixels(layout_width, layout_height):
