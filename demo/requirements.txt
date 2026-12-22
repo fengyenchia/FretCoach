@@ -4,3 +4,5 @@ opencv-contrib-python==5.0.0.93
 numpy==2.4.6
 pillow>=10
 sounddevice==0.5.6
+imageio-ffmpeg>=0.6,<1
+pyobjc-framework-Cocoa>=11,<13; sys_platform == "darwin"
