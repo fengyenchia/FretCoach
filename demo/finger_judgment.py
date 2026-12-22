@@ -55,8 +55,13 @@ class FingerState:
         size = len(self.points)
         return sum(p[0] for p in self.points) / size, sum(p[1] for p in self.points) / size
 
-    def observe(self, u, v, want_string, want_fret, now, scale_mm, span_nut_mm, span_per_fret_mm=0.35, *, bpm=None):
+    def observe(self, u, v, want_string, want_fret, now, scale_mm, span_nut_mm, span_per_fret_mm=0.35, *, bpm=None, mini_barre=False):
         """Return smoothed coordinates, the current match, and the two feedback flags."""
+        if mini_barre:
+            # One index landmark represents the entire first/second-string contact.
+            first, spacing = string_layout(u, scale_mm, span_nut_mm, span_per_fret_mm)
+            if first + 4 * spacing <= v <= first + 5.5 * spacing:
+                v = first + 4 * spacing
         if bpm is not None:
             # A fixed ten-frame average can retain most of a fast chord change on a slower camera.
             if self.points and now - self.points[-1][2] > MAX_FOLLOW_SAMPLE_GAP:
