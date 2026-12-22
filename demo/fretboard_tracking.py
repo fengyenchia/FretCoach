@@ -1,4 +1,4 @@
-"""Keep the four-point calibration attached to visible fretboard features."""
+"""Keep the six-point calibration attached to visible fretboard features."""
 from dataclasses import replace
 
 import cv2
@@ -10,6 +10,31 @@ from fretboard_search import MIN_NUT_CONTRAST, find_fretboard
 
 
 CORNER_NAMES = ("nut_6", "nut_1", "far_6", "far_1")
+CALIBRATION_NAMES = CORNER_NAMES + ("seven_6", "seven_1")
+HOLD_SECONDS = 0.35
+
+
+def fit_calibration(points):
+    """Fit all six observations; keep the tracker's nut/fifth coordinate convention."""
+    model = Fretboard({key: points[key] for key in CORNER_NAMES})
+    world = []
+    for fret in (0, 5, 7):
+        u = float(fret_distance(fret, model.scale_mm))
+        world.extend((u, model.string_v(string, u)) for string in (6, 1))
+    observed = np.float32([points[key] for key in CALIBRATION_NAMES])
+    for i in (0, 2):
+        if not cv2.isContourConvex(contour(observed[i:i+4])):
+            raise ValueError("請依序點琴枕、第五格、第七格的第 6、1 弦")
+    matrix, _ = cv2.findHomography(np.float32(world), observed, 0)
+    if matrix is None or np.min(np.c_[world, np.ones(6)] @ matrix[2]) <= 0:
+        raise ValueError("六點無法對齊，請重新校正")
+    fitted = cv2.perspectiveTransform(np.float32([world]), matrix)[0]
+    tolerance = max(4, .12 * np.linalg.norm(observed[0] - observed[1]))
+    if np.max(np.linalg.norm(fitted - observed, axis=1)) > tolerance:
+        raise ValueError("品絲位置不一致，請確認第五格與第七格")
+    return dict(zip(CORNER_NAMES, fitted[:4]))
+
+
 MIN_MATCHES = 8
 FLOW_RECHECK_ERROR = 8.0
 LOCAL_RETRY_SHIFT = 12.0
@@ -41,13 +66,17 @@ def hand_occlusion(shape, hand):
 
 class FretboardTracker:
     def __init__(self, frame, corners, hand, geometry_worker=None):
+        if "seven_6" in corners:
+            corners = fit_calibration(corners)
+        self.last_display = None
+        self.missing_since = None
         self.corners = np.float32([corners[name] for name in CORNER_NAMES])
         polygon = contour(self.corners)
         self.area = cv2.contourArea(polygon, oriented=True)
         height, width = frame.shape[:2]
         if (abs(self.area) < 300 or not cv2.isContourConvex(polygon)
                 or np.any(self.corners < 0) or np.any(self.corners >= (width, height))):
-            raise ValueError("四個點沒有圍出指板，請照順序重點琴枕和第五格")
+            raise ValueError("校正範圍無效，請重新點選六點")
 
         self.edge_lengths = np.linalg.norm(polygon - np.roll(polygon, 1, axis=0), axis=1)
         self.geometry_worker = geometry_worker
@@ -72,9 +101,52 @@ class FretboardTracker:
         if len(seed) < MIN_MATCHES or not self.well_spread(seed):
             raise ValueError("指板特徵太少，請移開按弦手、讓品絲清楚入鏡後再校正")
         self.points, self.descriptors = self.features(self.previous_gray, occlusion, initial=True)
+        self.grips = {}
+        self.finger_offsets = {}
         self.tracks = seed, seed
         self.full_anchor = self.previous_gray, self.tracks, self.corners
+        # Reserve a separate feature budget for the part beyond the fretting hand.
+        rear = self.feature_area.copy()
+        rear[[0, 3]] = self.board_region(4)[[1, 2]]
+        self.rear_area = rear
+        self.rear_anchor = None
+        self.seed_rear(self.previous_gray, occlusion)
         self.frames_since_match = 0
+
+    def seed_rear(self, gray, occlusion):
+        transform = cv2.getPerspectiveTransform(self.corners, self.last_corners)
+        area = cv2.perspectiveTransform(self.rear_area[None], transform)[0]
+        dst = self.flow_points(gray, occlusion, area)
+        if len(dst) >= 12:
+            src = cv2.perspectiveTransform(dst[None], np.linalg.inv(transform))[0]
+            if self.well_spread(src):
+                self.rear_anchor = gray, (src, dst), self.last_corners.copy()
+
+    def rear_pose(self, gray, occlusion):
+        if self.rear_anchor is None:
+            return None
+        pose = self.follow(gray, occlusion, win_size=(15, 15), levels=2, anchor=self.rear_anchor)
+        if pose is None or self.flow_error >= FLOW_RECHECK_ERROR:
+            return None
+        corners, src, dst, _ = pose
+        if (len(src) < 12 or not self.well_spread(src)
+                or self.corner_shift(corners, self.last_corners) > LOCAL_RETRY_SHIFT):
+            return None
+        # Never promote a rear-only estimate to a full-board calibration.
+        return corners, src, dst, False
+
+    def display_board(self, board, now):
+        """Hold the last verified grid for display only, never for scoring."""
+        if board is not None:
+            self.last_display = board
+            self.missing_since = None
+        elif self.out_of_view:
+            self.last_display = None
+        elif self.missing_since is None:
+            self.missing_since = now
+        elif now - self.missing_since >= HOLD_SECONDS:
+            self.last_display = None
+        return self.last_display
 
     def board_region(self, fret, margin=0):
         u = float(fret_distance(fret, self.reference.scale_mm))
@@ -129,12 +201,53 @@ class FretboardTracker:
     def corner_shift(a, b):
         return np.max(np.linalg.norm(a - b, axis=1))
 
-    def update(self, frame, hand):
+    def learn_grip(self, frame, hand, chord, anchors):
+        """Save visible wood/fret features in calibration coordinates, excluding fingers."""
+        if hand is None or self.lost_frames:
+            return "請讓格線穩定且手入鏡"
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        transform = cv2.getPerspectiveTransform(self.corners, self.last_corners)
+        polygon = cv2.perspectiveTransform(self.feature_area[None], transform)[0]
+        visible = self.flow_points(gray, hand_occlusion(gray.shape, hand), polygon)
+        if len(visible) < 12:
+            return "請露出更多品絲，再按空白鍵"
+        src = cv2.perspectiveTransform(visible[None], np.linalg.inv(transform))[0]
+        if not self.well_spread(src):
+            return "請露出更多品絲，再按空白鍵"
+        anchors[chord] = gray, (src, visible), self.last_corners.copy()
+        return None
+
+    def grip_pose(self, gray, occlusion, chord):
+        anchor = self.grips.get(chord, self.full_anchor)
+        pose = self.follow(gray, occlusion, levels=2, anchor=anchor)
+        if (pose is not None and len(pose[1]) >= 12 and self.well_spread(pose[1])
+                and self.flow_error < FLOW_RECHECK_ERROR
+                and self.corner_shift(pose[0], self.last_corners) <= LOCAL_RETRY_SHIFT):
+            return pose
+        return None
+
+    def update(self, frame, hand, chord=None):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         occlusion = hand_occlusion(gray.shape, hand)
         self.out_of_view = False
         recovering = self.lost_frames > 0
-        pose = self.recover(gray, occlusion) if recovering else self.track_pose(gray, occlusion)
+        pose = None
+        if not recovering:
+            pose = self.track_pose(gray, occlusion)
+        if (pose is None or not pose[3]) and not self.out_of_view and self.lost_frames <= SHORT_RECOVERY_FRAMES:
+            rear = self.rear_pose(gray, occlusion)
+            if rear is not None:
+                pose = rear
+                self.recovery_checks.clear()
+                self.reset_geometry_search()
+        if recovering and pose is None:
+            pose = self.recover(gray, occlusion)
+        if (pose is None and not self.out_of_view and self.lost_frames <= SHORT_RECOVERY_FRAMES
+                and (hand is not None or chord in self.grips)):
+            pose = self.grip_pose(gray, occlusion, chord)
+            if pose is not None:
+                self.recovery_checks.clear()
+                self.reset_geometry_search()
         if pose is None:
             self.lost_frames += 1
             if not recovering:
@@ -157,6 +270,7 @@ class FretboardTracker:
         self.previous_gray = gray
         if wide_pose:
             self.full_anchor = gray, self.tracks, self.last_corners
+            self.seed_rear(gray, occlusion)
         self.lost_frames = 0
         self.out_of_view = False
         board = replace(self.reference, corners=dict(zip(CORNER_NAMES, self.last_corners)))
@@ -224,6 +338,17 @@ class FretboardTracker:
         return None
 
     def recover(self, gray, occlusion):
+        # A short gap with strong, distributed flow does not need line-search confirmation.
+        # Keep the full geometric recovery for occlusion, drift, and larger movements.
+        if self.lost_frames <= SHORT_RECOVERY_FRAMES:
+            pose = self.follow(gray, occlusion)
+            if (pose is not None and pose[3] and self.covers_board(pose[1])
+                    and len(pose[1]) >= 2 * MIN_MATCHES
+                    and self.flow_error < FLOW_RECHECK_ERROR / 2
+                    and self.corner_shift(pose[0], self.last_corners) <= LOCAL_RETRY_SHIFT):
+                self.recovery_checks.clear()
+                self.reset_geometry_search()
+                return pose
         # During a brief interruption, prefer the last accepted view. A result
         # arriving from the slower full-frame scan should not interrupt a local recovery.
         if self.lost_frames <= SHORT_RECOVERY_FRAMES:
@@ -324,9 +449,9 @@ class FretboardTracker:
                         return (verified, src, dst, True), offsets
         return None
 
-    def follow(self, gray, occlusion, win_size=(15, 15), levels=1, from_full=False):
-        anchor_gray, anchor_tracks, anchor_corners = self.full_anchor
-        previous_gray, tracks = (anchor_gray, anchor_tracks) if from_full else (self.previous_gray, self.tracks)
+    def follow(self, gray, occlusion, win_size=(21, 21), levels=3, from_full=False, anchor=None):
+        anchor_gray, anchor_tracks, anchor_corners = anchor or self.full_anchor
+        previous_gray, tracks = (anchor_gray, anchor_tracks) if from_full or anchor is not None else (self.previous_gray, self.tracks)
         if previous_gray.shape != gray.shape:
             return None
         src, old = tracks
@@ -336,6 +461,8 @@ class FretboardTracker:
             expected = int(np.count_nonzero(occlusion[y, x] == 0))
         dst, found, error = cv2.calcOpticalFlowPyrLK(previous_gray, gray, old, None,
                                                      winSize=win_size, maxLevel=levels)
+        if dst is None or found is None or error is None:
+            return None
         error = error.ravel()
         good = found.ravel().astype(bool) & (error < 22)
         error = error[good]
@@ -344,6 +471,8 @@ class FretboardTracker:
             return None
         back, found, _ = cv2.calcOpticalFlowPyrLK(gray, previous_gray, dst, None,
                                                 winSize=win_size, maxLevel=levels)
+        if back is None or found is None:
+            return None
         good = found.ravel().astype(bool) & (np.linalg.norm(back - old, axis=1) < 1.2)
         height, width = gray.shape
         good &= np.isfinite(dst).all(axis=1) & (dst >= 0).all(axis=1) & (dst < (width, height)).all(axis=1)
@@ -362,7 +491,7 @@ class FretboardTracker:
         if pose is not None or self.out_of_view:
             return pose
         partial = self.follow_partial(src, dst, anchor_corners, gray.shape)
-        if partial is None or self.similarity_frames < PARTIAL_GRACE_FRAMES:
+        if anchor is not None or partial is None or self.similarity_frames < PARTIAL_GRACE_FRAMES:
             return partial
         # After a sustained occlusion, require visible frets and strings before
         # continuing to use motion measured on just part of the neck.

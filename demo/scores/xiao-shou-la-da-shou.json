@@ -139,5 +139,15 @@
       "chorus_common",
       "ending_3"
     ]
+  },
+  "recording": {
+    "file": "audio/xiao-shou-la-da-shou.mp3",
+    "volume": 0.01,
+    "chorus_cues": [52.52, 54.36, 56.19, 57.83, 60.18, 62.72, 64.48, 65.42,
+                    67.28, 69.12, 70.96, 72.10, 74.95, 77.43, 79.18, 80.13, 80.96, 82.65],
+    "scope_start_seconds": {
+      "full_song": 0.0,
+      "chorus": 53.45
+    }
   }
 }

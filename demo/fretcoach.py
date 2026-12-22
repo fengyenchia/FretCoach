@@ -93,7 +93,7 @@ CHORDS = {
     "Am": {"index": (2, 1), "middle": (4, 2), "ring": (3, 2)},
     "Em": {"middle": (5, 2), "ring": (4, 2)},
     "Dm": {"index": (1, 1), "middle": (3, 2), "ring": (2, 3)},
-    # Three-string F triad and open D7, both without a barre.
+    # Mini-barre F: index tip on string 2, also holding string 1.
     "F": {"index": (2, 1), "middle": (3, 2), "ring": (4, 3)},
     "D7": {"index": (2, 1), "middle": (3, 2), "ring": (1, 2)},
 }
@@ -101,7 +101,7 @@ CHORDS = {
 # Strings 6 to 1, with x for a string that is skipped.
 STRINGS = {
     "C": "x32010", "G": "320003", "Am": "x02210",
-    "Em": "022000", "F": "xx321x", "D7": "xx0212",
+    "Em": "022000", "F": "xx3211", "D7": "xx0212",
     "D": "xx0232", "A": "x02220", "E": "022100", "Dm": "xx0231",
 }
 
@@ -191,3 +191,9 @@ def contact_point(landmarks_px: np.ndarray, finger: str, k: float) -> np.ndarray
     tip, dip = FINGERS[finger]
     t, d = landmarks_px[tip], landmarks_px[dip]
     return t + k * (t - d)
+
+def finger_targets(chord):
+    """Include each pressed string, even when one fingertip covers two."""
+    yield from CHORDS[chord].items()
+    if chord == "F":
+        yield "index", (1, 1)

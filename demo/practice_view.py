@@ -45,7 +45,7 @@ NEXT_FINGER_MARK_BGR = ImageColor.getrgb(NEXT_FINGER_MARK)[::-1]
 
 FINGER_NUMBER = {"index": 1, "middle": 2, "ring": 3, "pinky": 4}
 CHORD_SHORTCUTS = tuple(zip("123456", ("C", "G", "Am", "Em", "F", "D")))
-COMMON_SHORTCUTS = "C 校正　M 鏡像　Esc 離開"
+COMMON_SHORTCUTS = "C 校正　H 按法　M 鏡像　Esc 離開"
 CALIBRATION_SHORTCUTS = "C 取消校正　Esc 離開"
 SCOPE_LABELS = {"chorus": "副歌", "full_song": "整首"}
 
@@ -154,7 +154,12 @@ def chord_card(draw, x, width, chord, current):
         pos = grid_x + (6 - string) * spacing
         y = grid_y + (fret - 1) * fret_height + fret_height // 2
         radius = 8
-        draw.ellipse((pos - radius, y - radius, pos + radius, y + radius), fill=ACCENT if current else SOFT)
+        if chord == "F" and finger == "index":
+            draw.rounded_rectangle((pos-radius, y-radius, pos+spacing+radius, y+radius),
+                                   radius=radius, fill=ACCENT if current else SOFT)
+            pos += spacing // 2
+        else:
+            draw.ellipse((pos - radius, y - radius, pos + radius, y + radius), fill=ACCENT if current else SOFT)
         text(draw, pos, y, str(FINGER_NUMBER[finger]), size=17, color=DARK, anchor="mm", bold=False)
 
 
@@ -259,6 +264,20 @@ def scope_buttons(panel_width):
     return {scope: (left + i * stride, top, tab_width, tab_height) for i, scope in enumerate(SCOPE_LABELS)}
 
 
+def restart_button(panel_width):
+    return panel_width - PANEL_PADDING - 132, 184, 132, 32
+
+
+def volume_buttons(panel_width):
+    left = playback_policy_button(panel_width)[0] - 196
+    return (left, 184, 32, 32), (left + 152, 184, 32, 32)
+
+
+def playback_policy_button(panel_width):
+    x, y, _, h = restart_button(panel_width)
+    return x - 148, y, 136, h
+
+
 def draw_scopes(draw, panel_width, selected):
     for scope, (x, y, w, h) in scope_buttons(panel_width).items():
         active = scope == selected
@@ -270,7 +289,7 @@ def draw_scopes(draw, panel_width, selected):
 
 @lru_cache(maxsize=64)
 def header(panel_width, pixel_size, chord, upcoming, bar, split_beat, half_beat, mode, mode_label, status,
-           rhythm=(), flash=None, bpm=None, scope=None, bar_count=0, menu_open=False, metronome_enabled=True):
+           rhythm=(), flash=None, bpm=None, scope=None, bar_count=0, menu_open=False, metronome_enabled=True, playback_policy="tracking", volume=1):
     draw = PanelDraw((panel_width, HEADER_HEIGHT), pixel_size)
     draw_mode_button(draw, panel_width, mode_label, menu_open)
     _, control_top, _, control_height = mode_button(panel_width)
@@ -295,6 +314,18 @@ def header(panel_width, pixel_size, chord, upcoming, bar, split_beat, half_beat,
     if mode == "single":
         chord_shortcuts(draw, next_x, right, chord)
     else:
+        x, y, w, h = restart_button(panel_width)
+        draw.rounded_rectangle((x, y, x + w, y + h), radius=7, fill=CARD, outline=SOFT)
+        text(draw, x + w // 2, y + h // 2, "重新播放", size=23, anchor="mm", bold=False)
+        x, y, w, h = playback_policy_button(panel_width)
+        draw.rounded_rectangle((x, y, x + w, y + h), radius=7, fill=CARD, outline=ACCENT)
+        text(draw, x + w // 2, y + h // 2, "偵測暫停" if playback_policy == "tracking" else "持續播放",
+             size=23, anchor="mm", bold=False)
+        minus, plus = volume_buttons(panel_width)
+        for (x, y, w, h), label in ((minus, "−"), (plus, "+")):
+            draw.rounded_rectangle((x, y, x+w, y+h), radius=7, fill=CARD, outline=SOFT)
+            text(draw, x+16, y+16, label, size=24, anchor="mm", bold=False)
+        text(draw, minus[0]+92, 200, f"伴奏 {volume}%", size=20, anchor="mm", bold=False)
         draw_scopes(draw, panel_width, scope)
         draw_metronome(draw, panel_width, metronome_enabled)
         draw_tempo(draw, panel_width, bpm)
@@ -347,7 +378,7 @@ def draw_chord_progress(screen, panel_width, practice):
     fill = (*ACCENT_BGR, 255)
     normal = (*ImageColor.getrgb(INK)[::-1], 255)
     left, gap = PANEL_PADDING + 118, 6
-    width = panel_width - left - PANEL_PADDING
+    width = volume_buttons(panel_width)[0][0] - left - 12
     scale_x, scale_y = screen.shape[1] / panel_width, screen.shape[0] / HEADER_HEIGHT
     y0, y1 = round(192 * scale_y), round(216 * scale_y)
     if y1 <= y0:
@@ -382,14 +413,14 @@ def shortcut_overlay(shortcuts, layout_size, pixel_size):
 
 
 @lru_cache(maxsize=16)
-def calibration_header(panel_width, pixel_size, instruction):
+def calibration_header(panel_width, pixel_size, instruction, keys=CALIBRATION_SHORTCUTS):
     draw = PanelDraw((panel_width, CALIBRATION_HEIGHT), pixel_size)
     right = panel_width - PANEL_PADDING
     shortcut_size = 23
-    available = right - PANEL_PADDING - text_width(CALIBRATION_SHORTCUTS, shortcut_size, bold=False) - 24
+    available = right - PANEL_PADDING - text_width(keys, shortcut_size, bold=False) - 24
     text(draw, PANEL_PADDING, 29, instruction, size=fit_font_size(instruction, 30, available, bold=False),
          color=ACCENT, bold=False)
-    text(draw, right, 29, CALIBRATION_SHORTCUTS, size=shortcut_size, anchor="rm", bold=False)
+    text(draw, right, 29, keys, size=shortcut_size, anchor="rm", bold=False)
     return draw.bgra()
 
 
@@ -401,7 +432,7 @@ def centered_lines(draw, x, y, lines, size, color=INK, anchor="lm", *, bold=True
 
 
 @lru_cache(maxsize=128)
-def footer(panel_width, pixel_size, lyric, feedback, show_points, finger_guide, sound_feedback):
+def footer(panel_width, pixel_size, lyric, feedback, show_points, finger_guide, sound_feedback, progress=0):
     draw = PanelDraw((panel_width, FOOTER_HEIGHT), pixel_size)
     center_x, row_center_y = panel_width // 2, FOOTER_HEIGHT // 2
     column_gap = 24
@@ -420,7 +451,15 @@ def footer(panel_width, pixel_size, lyric, feedback, show_points, finger_guide, 
         if center_width > center_space:
             center_size = max(1, int(center_size * center_space / center_width))
             center_width = max(text_width(line, center_size, bold=False) for line in center_lines)
-        centered_lines(draw, center_x, row_center_y, center_lines, center_size, anchor="mm", bold=False)
+        if lyric and not show_points and not finger_guide:
+            text(draw, center_x, row_center_y, lyric, center_size, "#ffffff", "mm", bold=False)
+            if progress:
+                mask = PanelDraw((panel_width, FOOTER_HEIGHT), pixel_size)
+                text(mask, center_x, row_center_y, lyric, center_size, ACCENT, "mm", bold=False)
+                edge = round((center_x + (progress / 100 - .5) * center_width) * draw.scale_x)
+                draw.image.paste(mask.image.crop((0, 0, edge, pixel_size[1])), (0, 0))
+        else:
+            centered_lines(draw, center_x, row_center_y, center_lines, center_size, anchor="mm", bold=False)
 
     feedback_lines = (feedback,)
     feedback_size = 29
@@ -445,7 +484,7 @@ def footer(panel_width, pixel_size, lyric, feedback, show_points, finger_guide, 
     return draw.bgra()
 
 
-REPORT_SIZE = (760, 296)
+REPORT_SIZE = (880, 364)
 REPORT_PALETTE = {
     "background": "#F4F3ED",
     "surface": "#FFFFFF",
@@ -465,58 +504,47 @@ REPORT_COLORS = {key: REPORT_PALETTE[key] for key in ("correct", "wrong", "unkno
 
 
 @lru_cache(maxsize=16)
-def practice_report(summary, sound_summary, bpm, pixel_size):
+def practice_report(summary, sound_summary, bpm, pixel_size, unavailable=0):
     draw = PanelDraw(REPORT_SIZE, pixel_size)
-    palette = REPORT_PALETTE
-    draw.rounded_rectangle((0, 0, 759, 295), radius=22, fill=palette["surface"])
     correct, wrong, unjudged, losses, longest = summary
-    text(draw, 36, 38, f"練習摘要　·　{bpm} BPM", size=29, color=palette["text"], bold=False)
-    entries = (("正確", correct, REPORT_COLORS["correct"]),
-               ("按錯", wrong, REPORT_COLORS["wrong"]),
-               ("無法判斷", unjudged, REPORT_COLORS["unknown"]))
-    bar_left, bar_right = 36, 724
-    bar_width = bar_right - bar_left
+    matched, mismatch, uncertain, missing, total = sound_summary
+    ink, muted, rule = "#1D3039", "#526673", "#E2E9EB"
+    green, red, amber, grey = "#16846A", "#DD5961", "#E7AE36", "#97A9B6"
+    draw.rounded_rectangle((0, 0, 879, 363), radius=22, fill="#FFFFFF", outline=rule)
+    draw.rounded_rectangle((34, 23, 40, 51), radius=3, fill=amber)
+    text(draw, 54, 37, "練習摘要", 28, ink, bold=False)
+    text(draw, 198, 39, TITLE, 18, muted, bold=False)
+    draw.rounded_rectangle((718, 18, 846, 56), radius=19, fill="#EDF6F3")
+    text(draw, 782, 37, f"{bpm} BPM", 19, "#126B58", "mm", bold=False)
+    draw.line((34, 72, 846, 72), width=1, fill=rule)
 
-    def draw_result_bar(y, counts):
-        total_count = sum(counts)
-        draw.rounded_rectangle((bar_left, y, bar_right, y + 16), radius=2,
-                               fill=palette["track"])
-        if not total_count:
-            return
-        edge = bar_left
-        cumulative = 0
-        for index, (count, color) in enumerate(zip(counts, REPORT_COLORS.values())):
-            cumulative += count
-            next_edge = bar_right if index == len(counts) - 1 else bar_left + round(
-                bar_width * cumulative / total_count)
+    def row(y, title, result, entries):
+        text(draw, 34, y, title, 21, ink, bold=False)
+        text(draw, 846, y, result, 18, muted, "rm", bold=False)
+        total_count = sum(count for _, count, _ in entries)
+        draw.rounded_rectangle((34, y+23, 846, y+37), radius=7, fill=rule)
+        edge = 34
+        for i, (label, count, color) in enumerate(entries):
+            end = edge + 812 * count / max(1, total_count)
             if count:
-                draw.rounded_rectangle((edge, y, next_edge, y + 16), radius=2, fill=color)
-            edge = next_edge
+                draw.rounded_rectangle((edge, y+23, end, y+37),
+                                       radius=min(6, (end-edge)/2), fill=color)
+            edge = end
+            x = 34 + i * 207
+            draw.ellipse((x, y+56, x+10, y+66), fill=color)
+            text(draw, x+19, y+61, label, 17, muted, bold=False)
+            text(draw, x+171, y+61, str(count), 19, ink, "rm", bold=False)
 
-    draw_result_bar(66, (correct, wrong, unjudged))
-    for index, (label, count, color) in enumerate(entries):
-        x = 36 + index * 228
-        draw.ellipse((x, 104, x + 10, 114), fill=color)
-        text(draw, x + 20, 109, f"{label} {count} 個", size=20, color=palette["text"], bold=False)
-
-    audio_correct, audio_wrong, audio_unknown, audio_missing, audio_total = sound_summary
-    text(draw, 36, 137, f"刷弦聲音　共 {audio_total} 次", size=17,
-         color=palette["muted"], bold=False)
-    draw_result_bar(145, (audio_correct, audio_wrong, audio_unknown + audio_missing))
-    sound_entries = (("相符", audio_correct, REPORT_COLORS["correct"]),
-                     ("不符", audio_wrong, REPORT_COLORS["wrong"]),
-                     ("未確認／未刷", audio_unknown + audio_missing, REPORT_COLORS["unknown"]))
-    for index, (label, count, color) in enumerate(sound_entries):
-        x = 36 + index * 228
-        draw.ellipse((x, 178, x + 10, 188), fill=color)
-        text(draw, x + 20, 183, f"{label} {count} 次", size=18,
-             color=palette["text"], bold=False)
-    draw.line((36, 204, 724, 204), width=1, fill=palette["border"])
-    text(draw, 36, 234, f"琴頸追蹤中斷 {losses} 次", size=20, color=palette["text"], bold=False)
-    text(draw, 366, 234, f"最久 {longest:.2f} 秒" if losses else "最久 —", size=20,
-         color=palette["text"], bold=False)
-    text(draw, 36, 278, "未確認原因會列在逐段報告：音量低、破音或和弦音不明確",
-         size=14, color=palette["muted"], bold=False)
+    segments = correct + wrong + unjudged
+    row(99, "和弦指位", f"{correct} / {segments} 段正確",
+        (("正確", correct, green), ("按錯", wrong, red), ("未判定", unjudged, grey)))
+    row(204, "刷弦聲音", f"{total-missing-unavailable} / {total} 拍有起音",
+        (("和弦相符", matched, green), ("和弦不符", mismatch, red),
+         ("未確認", uncertain, amber), ("未偵測起音", missing, grey)))
+    draw.line((34, 293, 846, 293), width=1, fill=rule)
+    text(draw, 34, 328, f"琴頸追蹤中斷 {losses} 次", 17, ink, bold=False)
+    text(draw, 242, 328, f"最長 {longest:.2f} 秒" if losses else "最長 —", 17, muted, bold=False)
+    text(draw, 846, 328, "未確認的拍點不計為按錯", 16, muted, "rm", bold=False)
     return draw.bgra()
 
 
@@ -585,7 +613,7 @@ def practice_report_image(title, scope, timestamp, bpm, summary, sound_summary, 
                             sum(value is False for value in sound_results),
                             sum(value is None for value in sound_results))
             if sound_results:
-                sound_label = f"聲音 相{sound_counts[0]} 不{sound_counts[1]} 未{sound_counts[2]} 漏{sound_results.count('missing')}"
+                sound_label = f"聲音 相{sound_counts[0]} 不{sound_counts[1]} 未{sound_counts[2]} 無起音{sound_results.count('missing')}"
                 sound_color = colors["wrong"] if sound_counts[1] else (
                     colors["unknown"] if sound_counts[2] or "missing" in sound_results else colors["correct"])
                 reason = next((value for value in sound_reasons if value), None)
@@ -615,8 +643,8 @@ def practice_report_image(title, scope, timestamp, bpm, summary, sound_summary, 
     entries = (
         ("指位判定", (f"按對 {correct}", f"按錯 {wrong}", f"未判斷 {unjudged}"),
          (correct, wrong, unjudged), (colors["correct"], colors["wrong"], colors["unknown"])),
-        ("刷弦聲音", (f"相符 {audio_correct}", f"不符 {audio_wrong}", f"未確認 {audio_unknown}／未刷 {audio_missing}"),
-         (audio_correct, audio_wrong, audio_unknown + audio_missing), (colors["correct"], colors["wrong"], colors["unknown"])),
+        ("刷弦聲音", (f"相符 {audio_correct}", f"不符 {audio_wrong}", f"未確認 {audio_unknown}・未起音 {audio_missing}"),
+         (audio_correct, audio_wrong, audio_unknown, audio_missing), (colors["correct"], colors["wrong"], "#DDA329", colors["unknown"])),
     )
     card_y = summary_y + 56
     metric_width = 408
@@ -654,13 +682,13 @@ def practice_report_image(title, scope, timestamp, bpm, summary, sound_summary, 
          color=palette["muted"], bold=False)
     note_y = summary_y + summary_height - 18
     text(draw, padding + 24, note_y,
-         f"指位依每段最後一次穩定判定。聲音依刷法拍點判定（共 {audio_total} 次）；灰色包含未確認與未刷。",
+         f"指位依每段最後一次穩定判定。聲音依刷法拍點判定（共 {audio_total} 次）；聲音黃色為未確認，灰色為未偵測起音。",
          size=13, color=palette["muted"], bold=False)
     return draw.bgra()
 
 
-def render(frame, chord, practice, feedback, window_size, calibrating=False, *,
-           show_points=False, menu_open=False, selected_preset=None, sound_feedback=None, metronome_enabled=True):
+def render(frame, chord, practice, feedback, window_size, calibrating=False, *, grip_title=None,
+           show_points=False, menu_open=False, selected_preset=None, sound_feedback=None, metronome_enabled=True, volume=1):
     """Return the window image, camera rectangle and clickable controls."""
     width, height = window_size
     if width < 3 or height < 3:
@@ -673,15 +701,19 @@ def render(frame, chord, practice, feedback, window_size, calibrating=False, *,
 
     top_layout_height = CALIBRATION_HEIGHT if calibrating else HEADER_HEIGHT
     top_pixels = panel_pixels(panel_width, top_layout_height)
+    progress = 0
     lyric = None
     finger_guide = ()
     shortcuts = COMMON_SHORTCUTS
     status = ""
-    if calibrating:
+    if grip_title:
+        top = calibration_header(panel_width, top_pixels, grip_title, "空白鍵 採用　S 跳過　H 取消")
+        lyric = chord
+    elif calibrating:
         top = calibration_header(panel_width, top_pixels, feedback)
         feedback = ""
     elif practice is None:
-        finger_guide = tuple(f"{FINGER_NAMES[finger]} {string}弦{fret}格"
+        finger_guide = tuple("食指 1、2弦1格" if chord == "F" and finger == "index" else f"{FINGER_NAMES[finger]} {string}弦{fret}格"
                              for finger, (string, fret) in CHORDS[chord].items())
         top = header(panel_width, top_pixels, chord, None, None, None, None, "single",
                      f"單獨練 {chord}", "", menu_open=menu_open)
@@ -693,6 +725,8 @@ def render(frame, chord, practice, feedback, window_size, calibrating=False, *,
             status = f"{scope_label}完成"
             space_action = f"重練{scope_label}"
         elif practice.mode == "manual":
+            if practice.manual_pause_since is not None:
+                status = "等待指板"
             space_action = "下一個和弦" if following is not None else f"完成{scope_label}"
         else:
             space_action = "開始／暫停"
@@ -702,22 +736,24 @@ def render(frame, chord, practice, feedback, window_size, calibrating=False, *,
                 status = f"預備拍  {5 + floor(practice.position)} / 4"
             else:
                 status = "跟拍中"
-        shortcuts = f"空白鍵 {space_action}　{COMMON_SHORTCUTS}"
+        shortcuts = f"T 播放模式　R 重新播放　空白鍵 {space_action}　{COMMON_SHORTCUTS}"
         preset = PRACTICE_PRESETS.get(selected_preset)
         mode_label = preset.label if preset else ("手動練習" if practice.mode == "manual" else "慢速跟拍")
         top = header(panel_width, top_pixels, chord, following.chord if following else None, current.bar,
                      current.beat if current.beats == 2 else None,
                      practice.half_beat, practice.mode, mode_label, status,
                      practice.rhythm, practice.strum_flash, practice.bpm,
-                     practice.scope, practice.bar_count, menu_open=menu_open, metronome_enabled=metronome_enabled)
-        lyric = practice.current_lyric
+                     practice.scope, practice.bar_count, menu_open=menu_open, metronome_enabled=metronome_enabled,
+                     playback_policy=practice.playback_policy, volume=volume)
+        lyric, progress = practice.karaoke
         if not lyric and practice.scope == "full_song":
             lyric = current.section_label
+            progress = 0
         top = top.copy()
         draw_chord_progress(top, panel_width, practice)
 
     bottom = footer(panel_width, panel_pixels(panel_width, FOOTER_HEIGHT), lyric, feedback,
-                    show_points and not calibrating, finger_guide, sound_feedback)
+                    show_points and not calibrating, finger_guide, sound_feedback, round(progress * 100))
     top_pad = round(HEADER_TOP_PADDING * scale)
     top_h = top_pad + top.shape[0]
     bottom_h = bottom.shape[0]
@@ -734,7 +770,7 @@ def render(frame, chord, practice, feedback, window_size, calibrating=False, *,
         button = map_control(mode_button(panel_width), (panel_width, HEADER_HEIGHT), header_placement)
         controls["mode_menu"] = button
         bx, by, bw, bh = button
-        shortcut_layout = max(560, text_width(shortcuts, 24, bold=False) + 48), 60
+        shortcut_layout = min(panel_width - PANEL_PADDING, max(560, text_width(shortcuts, 24, bold=False) + 48)), 60
         shortcut_w, shortcut_h = panel_pixels(*shortcut_layout)
         shortcut_panel = shortcut_overlay(shortcuts, shortcut_layout, (shortcut_w, shortcut_h))
         shortcut_top = top_h + round(16 * scale)
@@ -745,12 +781,17 @@ def render(frame, chord, practice, feedback, window_size, calibrating=False, *,
             buttons = dict(zip(("tempo_down", "tempo_up"), tempo_buttons(panel_width)))
             buttons.update(scope_buttons(panel_width))
             buttons["toggle_metronome"] = metronome_button(panel_width)
+            buttons["volume_down"], buttons["volume_up"] = volume_buttons(panel_width)
+            buttons["restart"] = restart_button(panel_width)
+            buttons["playback_policy"] = playback_policy_button(panel_width)
             for name, rect in buttons.items():
                 controls[name] = map_control(rect, (panel_width, HEADER_HEIGHT), header_placement)
             if practice.complete:
                 report = practice_report(
                     practice.report, practice.sound_report, practice.report_bpm or practice.bpm,
-                    panel_pixels(*REPORT_SIZE),
+                    panel_pixels(*(2 * v for v in REPORT_SIZE)),
+                    sum(reason in ("麥克風未開啟", "音訊資料中斷")
+                        for reasons in practice.sound_reasons.values() for reason in reasons),
                 )
                 place_image(report, screen[top_h + shortcut_h + round(24 * scale):-bottom_h])
         if menu_open:

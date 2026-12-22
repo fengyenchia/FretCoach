@@ -8,7 +8,7 @@ from pathlib import Path
 
 MIN_BPM = 60
 MAX_BPM = 130
-DEFAULT_BPM = 60
+DEFAULT_BPM = 65
 TRACKING_PAUSE_SECONDS = 0.35
 # Suggested lyric cues for the practice score, one fragment per chord change.
 # These cues follow practice steps and do not represent recording timestamps.
@@ -21,11 +21,6 @@ LYRIC_CUES = {
     ),
     "ending_1": ("手", ""),
 }
-BEGINNER_STRUM = ("↓", "·") * 4
-STRUM = ("↓", "·", "↓", "↑", "·", "↑", "↓", "↑")
-SPLIT_STRUM = ("↓", "·", "↓", "↑", "↓", "·", "↓", "↑")
-
-
 @dataclass(frozen=True)
 class PracticePreset:
     label: str
@@ -36,10 +31,8 @@ class PracticePreset:
 
 
 PRACTICE_PRESETS = {
-    "beginner_manual": PracticePreset("入門下刷・手動換和弦", "manual"),
-    "beginner_slow": PracticePreset("入門下刷・自動跟拍", "slow"),
-    "standard_manual": PracticePreset("正式上下刷・手動換和弦", "manual", "standard"),
-    "standard_slow": PracticePreset("正式上下刷・自動跟拍", "slow", "standard"),
+    "beginner_manual": PracticePreset("每段一刷・手動換和弦", "manual"),
+    "beginner_slow": PracticePreset("每段一刷・自動跟拍", "slow"),
     "single_d": PracticePreset("單獨練 D", None, chord="D"),
 }
 
@@ -100,6 +93,8 @@ class Practice:
         self.mode = mode
         self.bpm = bpm
         self.strum = strum
+        self.playback_policy = "tracking"
+        self.manual_pause_since = None
         self.scope = ""
         self.set_scope(scope)
 
@@ -112,6 +107,7 @@ class Practice:
             self.reset()
 
     def reset(self):
+        self.manual_pause_since = None
         self.index = 0
         self.position = 0.0
         self.loop_since = None
@@ -135,7 +131,7 @@ class Practice:
 
     @property
     def playing(self):
-        return (not self.complete and self.position >= 0
+        return (self.manual_pause_since is None and not self.complete and self.position >= 0
                 and (self.loop_since is not None if self.mode == "manual" else self.running_since is not None))
 
     def record_tracking(self, visible, now):
@@ -180,44 +176,30 @@ class Practice:
         self.sound_reasons.setdefault(index, []).append(reason if result is None else None)
 
     def schedule_strums(self, now: float):
-        """Schedule every crossed score slot, including slots crossed by a slow frame."""
-        if not self.playing and not self.complete:
-            return []
+        """One downstroke per score step, including starts crossed by a slow frame."""
         manual = self.mode == "manual"
-        position = ((now - self.loop_since) * self.bpm / 60 if manual and self.loop_since is not None
-                    else self.position)
-        last_slot = floor(position * 2)
-        if not manual:
-            last_slot = min(last_slot, self._arrangement.total_beats * 2 - 1)
-        previous = self._last_scheduled_strum
-        first_slot = 0 if previous is None else previous + 1
+        if not self.playing and (manual or not self.complete):
+            return []
+        starts = self._arrangement.start_beats
+        first = self.index if self._last_scheduled_strum is None else self._last_scheduled_strum + 1
+        if not manual and self._last_scheduled_strum is None:
+            first = 0
+        last = self.index if manual else bisect_right(starts, self.position) - 1
         events = []
-        for absolute_slot in range(first_slot, last_slot + 1):
-            if absolute_slot < 0:
-                continue
-            beat = absolute_slot / 2
-            if manual:
-                index = self.index
-                slot = self.step.beat * 2 + absolute_slot % (self.step.beats * 2)
-            else:
-                index = max(0, bisect_right(self._arrangement.start_beats, beat) - 1)
-                slot = absolute_slot % 8
+        for index in range(first, last + 1):
             step = self._arrangement.steps[index]
-            rhythm = BEGINNER_STRUM if self.strum == "beginner" else (
-                SPLIT_STRUM if step.beats == 2 else STRUM)
-            stroke = rhythm[slot]
-            if stroke == "·":
-                continue
-            gap_beats = 1.0 if self.strum == "beginner" else 0.5
-            window = min(0.45, gap_beats * 60 / self.bpm * 0.8)
+            beat = starts[index]
+            position = self.position
+            window = min(0.62, step.beats * 60 / self.bpm * 0.94)
             expected_at = now - (position - beat) * 60 / self.bpm
             events.append({"id": self._next_sound_event_id, "index": index,
-                           "chord": step.chord, "stroke": stroke,
+                           "chord": step.chord, "stroke": "↓",
                            "expected_at": expected_at,
+                           "tail": min(1.32, step.beats * 60 / self.bpm - window),
                            "start": expected_at - window * 0.35,
                            "end": expected_at + window * 0.65})
             self._next_sound_event_id += 1
-        self._last_scheduled_strum = last_slot
+        self._last_scheduled_strum = last
         return events
 
     @property
@@ -234,14 +216,28 @@ class Practice:
         return self._arrangement.bar_count
 
     @property
+    def karaoke(self):
+        if self.scope != "chorus" or self.mode != "slow":
+            return self.step.lyric, self.chord_elapsed_beats / self.step.beats
+        if self.complete or (self.running_since is None and self.last_beat is None):
+            return "", 0
+        seconds = _score["recording"]["scope_start_seconds"]["chorus"] + self.position * 60 / ORIGINAL_BPM
+        cues = _score["recording"]["chorus_cues"]
+        index = bisect_right(cues, seconds) - 1
+        if index < 0 or index >= len(cues) - 1:
+            return "", 0
+        lines = LYRIC_CUES["chorus_common"] + LYRIC_CUES["ending_1"]
+        return lines[index], (seconds - cues[index]) / (cues[index + 1] - cues[index])
+
+    @property
     def current_lyric(self):
-        return self.step.lyric
+        return self.karaoke[0]
 
     @property
     def rhythm(self):
-        if self.strum == "beginner":
-            return BEGINNER_STRUM
-        return SPLIT_STRUM if self.step.beats == 2 else STRUM
+        if self.mode == "manual" and (self.last_beat or 0) >= self.step.beats:
+            return ("·",) * 8
+        return tuple("↓" if slot == self.step.beat * 2 else "·" for slot in range(8))
 
     @property
     def chord_elapsed_beats(self):
@@ -250,7 +246,7 @@ class Practice:
 
     @property
     def half_beat(self):
-        if self.complete or self.position < 0:
+        if self.complete or self.position < 0 or self.manual_pause_since is not None:
             return None
         if self.mode == "manual" and self.loop_since is None:
             return None
@@ -277,14 +273,15 @@ class Practice:
 
     @property
     def fingering_preview(self) -> Step | None:
-        """Cue the next chord from the third actual stroke of the current chord."""
+        """Preview the next chord halfway through the current hold."""
         slot = self.half_beat
         if slot is None or (self.mode == "slow" and self.running_since is None):
             return None
-        strokes = sum(stroke != "·" for stroke in self.rhythm[self.step.beat * 2:slot + 1])
-        return self.upcoming if strokes >= 3 else None
+        elapsed = self.last_beat if self.mode == "manual" else self.chord_elapsed_beats
+        return self.upcoming if (elapsed or 0) >= self.step.beats / 2 else None
 
     def move(self, amount: int):
+        self.manual_pause_since = None
         length = len(self._arrangement.steps)
         index = self.index + amount
         if self.complete and amount < 0:
@@ -294,7 +291,7 @@ class Practice:
         self.loop_since = None
         self.running_since = None
         self.last_beat = None
-        self._last_scheduled_strum = None
+        self._last_scheduled_strum = self.index - 1
         self.complete = index >= length
         if self.complete:
             self.report_bpm = self.bpm
@@ -305,8 +302,9 @@ class Practice:
         if bpm == self.bpm:
             return
         if self.mode == "manual" and self.loop_since is not None:
-            elapsed = (now - self.loop_since) * self.bpm / 60
-            self.loop_since = now - elapsed * 60 / bpm
+            clock = self.manual_pause_since if self.manual_pause_since is not None else now
+            elapsed = (clock - self.loop_since) * self.bpm / 60
+            self.loop_since = clock - elapsed * 60 / bpm
         elif self.running_since is not None:
             self.running_since = now - self.position * 60 / bpm
         self.bpm = bpm
@@ -322,9 +320,36 @@ class Practice:
                 self.position = -4.0
             self.running_since = now - self.position * 60 / self.bpm
 
+    def update_auto_tracking(self, visible: bool, lost_since, now: float, paused: bool):
+        """Resume only tracking-induced pauses; leave user pauses untouched."""
+        if self.mode != "slow":
+            return False
+        if paused and (visible or self.playback_policy == "continuous"):
+            self.toggle_play(now)
+            return False
+        if (self.playback_policy == "tracking" and lost_since is not None
+                and now - lost_since >= TRACKING_PAUSE_SECONDS and self.running_since is not None):
+            self.toggle_play(now)
+            return not self.complete
+        return paused
+
+    def update_manual_tracking(self, visible: bool, now: float):
+        """Freeze the manual loop without losing its phase when tracking is required."""
+        if self.mode != "manual":
+            return
+        if self.playback_policy == "tracking" and not visible:
+            if self.manual_pause_since is None:
+                self.manual_pause_since = now
+        elif self.manual_pause_since is not None:
+            if self.loop_since is not None:
+                self.loop_since += now - self.manual_pause_since
+            self.manual_pause_since = None
+
     def tick(self, now: float) -> bool | None:
         """Update the clock. On a new beat, return whether to play the accent."""
         if self.mode == "manual":
+            if self.manual_pause_since is not None:
+                return None
             if not self.complete:
                 if self.loop_since is None:
                     self.loop_since = now
