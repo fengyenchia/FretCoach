@@ -19,12 +19,15 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
+from backing_track import BackingTrack
 from button_cursor import ButtonCursor, button_at
 from chord_audio import MicrophoneChordCheck
-from chorus import DEFAULT_BPM, MAX_BPM, MIN_BPM, PRACTICE_PRESETS, TITLE, TRACKING_PAUSE_SECONDS, Practice
+from chorus import DEFAULT_BPM, MAX_BPM, MIN_BPM, PRACTICE_PRESETS, TITLE, Practice
 from finger_judgment import DEFAULT_DWELL, DEFAULT_WINDOW, WRONG_FRAMES_FOR_HINT, FingerState
-from fretcoach import CHORDS, FINGERS, FINGER_NAMES, Fretboard, contact_point, draw_number, fret_distance
-from fretboard_tracking import CORNER_NAMES, FretboardTracker, contour
+from fretcoach import finger_targets, CHORDS, FINGERS, FINGER_NAMES, Fretboard, contact_point, draw_number, fret_distance
+from fretboard_tracking import CALIBRATION_NAMES, FretboardTracker, contour
+from grip_calibration import GripCalibration
+from window_backend import PracticeWindow
 from practice_view import (
     ACCENT_BGR, CHORD_SHORTCUTS, FINGER_NUMBER, NEXT_FINGER_MARK_BGR,
     SCOPE_LABELS, draw_strum_strings, practice_report_image, render,
@@ -36,10 +39,11 @@ CHORD_KEYS = dict(CHORD_SHORTCUTS)
 RED, GREY, WHITE = (60, 60, 230), (170, 170, 170), (255, 255, 255)
 RAW_TIP_BLUE = (255, 180, 111)
 FINGER_MARK_OPACITY = 0.50
-TARGET_RADIUS = 8
+TARGET_RADIUS = 24
 WINDOW = "FretCoach"
 EXIT_KEY = "\x1b"
 BPM_STEP = 5
+practice_window = None
 CAMERA_LOCAL_CONTRAST_BLEND = 0.65
 CAMERA_EDGE_STRENGTH = 0.40
 CAMERA_EDGE_THRESHOLD = 3
@@ -191,10 +195,8 @@ class ScreenRecorder:
         self.audio_file = None
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg is None:
-            if self.audio_path.is_file():
-                self.audio_path.unlink()
-            print(f"找不到 FFmpeg；只保留無聲影片：{self.video_path}")
-            return
+            import imageio_ffmpeg
+            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
         command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-n", "-i", str(self.video_path),
                    "-i", str(self.audio_path), "-map", "0:v:0", "-map", "1:a:0",
                    "-c:v", "copy" if self.video_path.suffix == ".mp4" else "libx264",
@@ -245,8 +247,10 @@ def enhance_camera_frame(frame, clahe):
 
 
 def play_click(accent):
-    import winsound
-
+    try:
+        import winsound
+    except ImportError:
+        return
     try:
         winsound.Beep(1240 if accent else 840, 38)
     except RuntimeError:
@@ -306,17 +310,17 @@ def window_open():
 
 
 def read_key(delay):
-    return chr(cv2.waitKey(delay) & 0xFF).lower()
+    return practice_window.read_key(delay)
 
 
 def show_frame(frame, chord, practice, feedback, calibrating=False, *,
                show_points=False, menu_open=False, selected_preset=None, cursor=None, sound_feedback=None,
-               metronome_enabled=True, recorder=None):
-    _, _, w, h = cv2.getWindowImageRect(WINDOW)
+               metronome_enabled=True, recorder=None, grip_title=None, volume=1):
+    w, h = practice_window.size()
     image, camera_rect, controls = render(
-        frame, chord, practice, feedback, (w, h), calibrating=calibrating,
+        frame, chord, practice, feedback, (w, h), calibrating=calibrating, grip_title=grip_title,
         show_points=show_points, menu_open=menu_open, selected_preset=selected_preset, sound_feedback=sound_feedback,
-        metronome_enabled=metronome_enabled,
+        metronome_enabled=metronome_enabled, volume=volume,
     )
     if menu_open:
         controls = {name: rect for name, rect in controls.items() if name == "mode_menu" or name in PRACTICE_PRESETS}
@@ -336,7 +340,8 @@ def show_frame(frame, chord, practice, feedback, calibrating=False, *,
 def calibrate(frame, chord, practice, cursor=None, recorder=None) -> dict | None:
     pts = []
     names = ("第 6 弦和琴枕的交點", "第 1 弦和琴枕的交點",
-             "第 6 弦和第 5 格品絲的交點", "第 1 弦和第 5 格品絲的交點")
+             "第 6 弦和第 5 格品絲的交點", "第 1 弦和第 5 格品絲的交點",
+             "第 6 弦和第 7 格品絲的交點", "第 1 弦和第 7 格品絲的交點")
     camera_rect = None
     h, w = frame.shape[:2]
     hover = None
@@ -365,7 +370,7 @@ def calibrate(frame, chord, practice, cursor=None, recorder=None) -> dict | None
                 draw_number(image, i, (x + 12, y - 9), 0.52, ACCENT_BGR, bold=False)
             if hover is not None:
                 draw_calibration_zoom(image, frame, hover)
-            hint = f"校正 {len(pts) + 1}/4　請點{names[len(pts)]}"
+            hint = f"校正 {len(pts) + 1}/{len(names)}　請點{names[len(pts)]}"
             camera_rect, _ = show_frame(image, chord, practice, hint, calibrating=True,
                                         cursor=cursor, recorder=recorder)
             key = read_key(20)
@@ -379,7 +384,7 @@ def calibrate(frame, chord, practice, cursor=None, recorder=None) -> dict | None
             cv2.setMouseCallback(WINDOW, lambda *_: None)
     if len(pts) != len(names):
         return None
-    return dict(zip(CORNER_NAMES, pts))
+    return dict(zip(CALIBRATION_NAMES, pts))
 
 
 def draw_calibration_zoom(image, source, point):
@@ -421,21 +426,35 @@ def target_world(board: Fretboard, string: int, fret: int, *, cell_position=0.7)
     return np.array([u, board.string_v(string, u)], dtype=np.float32)
 
 
+def draw_chord_target(markers, board, point, finger, color, chord):
+    if chord != "F" or finger != "index":
+        draw_finger_target(markers, point, finger, color)
+        return
+    ends = board.to_image([target_world(board, string, 1) for string in (1, 2)])
+    delta = np.rint(ends[0] - ends[1]).astype(int)
+    other = tuple(point + delta)
+    center = tuple(point + delta // 2)
+    radius = max(8, min(TARGET_RADIUS, round(np.linalg.norm(delta) * .65)))
+    cv2.line(markers, point, other, color, 2*radius, cv2.LINE_AA)
+    cv2.line(markers, point, other, (0, 0, 0), 2*radius-4, cv2.LINE_AA)
+    draw_number(markers, 1, center, radius * .05, color, bold=False, outline=False)
+
+
 def draw_finger_target(markers, point, finger, color):
     cv2.circle(markers, point, TARGET_RADIUS, (0, 0, 0), -1, cv2.LINE_AA)
-    cv2.circle(markers, point, TARGET_RADIUS, color, 1, cv2.LINE_AA)
-    draw_number(markers, FINGER_NUMBER[finger], point, 0.43, color, bold=False, outline=False)
+    cv2.circle(markers, point, TARGET_RADIUS, color, 3, cv2.LINE_AA)
+    draw_number(markers, FINGER_NUMBER[finger], point, 1.3, color, bold=False, outline=False)
 
 
 def draw_fingering_preview(markers, board, current_chord, next_chord):
-    current_positions = {position: finger for finger, position in CHORDS[current_chord].items()}
+    current_positions = {position: finger for finger, position in finger_targets(current_chord)}
     for finger, (string, fret) in CHORDS[next_chord].items():
         current_finger = current_positions.get((string, fret))
-        if current_finger == finger:
+        if current_finger == finger and not (next_chord == "F" and finger == "index" and current_chord != "F"):
             continue
         cell_position = 0.28 if current_finger is not None else 0.7
         point = board.to_image([target_world(board, string, fret, cell_position=cell_position)])[0]
-        draw_finger_target(markers, tuple(map(int, point)), finger, NEXT_FINGER_MARK_BGR)
+        draw_chord_target(markers, board, tuple(map(int, point)), finger, NEXT_FINGER_MARK_BGR, next_chord)
 
 
 def active_preset(practice, chord):
@@ -448,6 +467,7 @@ def active_preset(practice, chord):
 
 
 def run(a, geometry_worker):
+    global practice_window
     if not MODEL.is_file():
         raise SystemExit(f"Missing hand tracking model: {MODEL}. Download it using demo/README.md.")
     cap = cv2.VideoCapture(0)
@@ -459,7 +479,8 @@ def run(a, geometry_worker):
     crop_landmarker = None
     missed_hand_frames = 0
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    song_practice = Practice(a.mode, a.bpm, a.strum)
+    song_practice = Practice(a.mode, a.bpm, "beginner")
+    song_practice.playback_policy = a.playback_policy
     practice = None if a.chord else song_practice
     chord = a.chord or practice.step.chord
     mirror = True
@@ -468,12 +489,17 @@ def run(a, geometry_worker):
     menu_open = False
     tracker = None
     microphone = None
+    lesson = None
+    grip_until = 0
     calibration_hint = "按 C 校正琴頸，再開始練習"
     lost_since = None
     paused_for_tracking = False
     metronome_enabled = not a.mute
     t0, lat, hits = time.perf_counter(), [], {"frames": 0, "board": 0, "hand": 0, "all_ok": 0}
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+    practice_window = PracticeWindow(WINDOW)
+    # Clear Cocoa firstContent before resizing/fullscreen, so first imshow cannot shrink it.
+    cv2.imshow(WINDOW, np.zeros((704, 1040, 3), dtype=np.uint8))
     cv2.resizeWindow(WINDOW, 1040, 704)
     cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
     cursor = ButtonCursor(WINDOW) if cv2.currentUIFramework() == "WIN32" else None
@@ -481,10 +507,37 @@ def run(a, geometry_worker):
     rendered_at = t0
     recorder = ScreenRecorder()
     atexit.register(recorder.close)
+    backing_track = BackingTrack(a.bpm)
+    atexit.register(backing_track.close)
+
+    def restart_practice():
+        nonlocal chord, paused_for_tracking
+        if practice is None:
+            return
+        backing_track.sync(None)
+        practice.reset()
+        chord = practice.step.chord
+        paused_for_tracking = (practice.mode == "slow" and practice.playback_policy == "tracking"
+                               and (tracker is None or tracker.lost_frames > 0))
+        if practice.mode == "slow" and not paused_for_tracking:
+            practice.toggle_play(time.perf_counter())
+        if microphone is not None:
+            microphone.reset_for_chord(chord)
+        for state in states.values():
+            state.reset()
+
+    def toggle_playback_policy():
+        nonlocal paused_for_tracking
+        song_practice.playback_policy = ("continuous" if song_practice.playback_policy == "tracking" else "tracking")
+        print("播放模式：" + ("持續播放" if song_practice.playback_policy == "continuous" else "偵測暫停"))
+        if song_practice.playback_policy == "continuous" and paused_for_tracking:
+            song_practice.toggle_play(time.perf_counter())
+            paused_for_tracking = False
 
     def apply_preset(preset):
         nonlocal practice, chord, paused_for_tracking
         paused_for_tracking = False
+        backing_track.sync(None)
         song_practice.reset_tracking_observation()
         if microphone is not None:
             microphone.reset_for_chord(chord)
@@ -515,7 +568,13 @@ def run(a, geometry_worker):
         if hit == "mode_menu" and event == cv2.EVENT_LBUTTONDOWN:
             menu_open = True
         elif practice is not None:
-            if hit == "toggle_metronome":
+            if hit == "restart" and event == cv2.EVENT_LBUTTONDOWN:
+                restart_practice()
+            elif hit == "playback_policy" and event == cv2.EVENT_LBUTTONDOWN:
+                toggle_playback_policy()
+            elif hit in ("volume_down", "volume_up"):
+                backing_track.change_volume(5 if hit == "volume_up" else -5)
+            elif hit == "toggle_metronome":
                 if event == cv2.EVENT_LBUTTONDOWN:
                     metronome_enabled = not metronome_enabled
             elif hit in SCOPE_LABELS:
@@ -532,7 +591,7 @@ def run(a, geometry_worker):
         if not ok:
             break
         if microphone is None:
-            microphone = MicrophoneChordCheck(audio_sink=recorder.record_audio)
+            microphone = MicrophoneChordCheck(audio_sink=recorder.record_audio, reference=backing_track.reference)
         now = time.perf_counter()
         ts_ms = int((now - t0) * 1000)
         h, w = camera_frame.shape[:2]
@@ -553,29 +612,31 @@ def run(a, geometry_worker):
             missed_hand_frames = 0
 
         enhanced_frame = enhance_camera_frame(camera_frame, clahe)
-        board = tracker.update(enhanced_frame, hand) if tracker is not None else None
+        if lesson is not None:
+            chord = lesson.chord
+        board = tracker.update(enhanced_frame, hand, chord) if tracker is not None else None
 
         if board is not None:
             hits["board"] += 1
             lost_since = None
         elif lost_since is None:
             lost_since = now
-        if practice is not None:
-            if board is not None and paused_for_tracking:
-                practice.toggle_play(now)
-                paused_for_tracking = False
-            elif (lost_since is not None and now - lost_since >= TRACKING_PAUSE_SECONDS
-                  and practice.running_since is not None):
-                practice.toggle_play(now)
-                paused_for_tracking = not practice.complete
+        if lesson is None and practice is not None:
+            practice.update_manual_tracking(board is not None, now)
+            paused_for_tracking = practice.update_auto_tracking(
+                board is not None, lost_since, now, paused_for_tracking)
             # Wait for calibration before starting the manual rhythm and its metronome.
-            click = practice.tick(now) if tracker is not None else None
+            click = practice.tick(now) if tracker is not None or practice.playback_policy == "continuous" else None
             if click is not None and metronome_enabled:
-                Thread(target=play_click, args=(click,), daemon=True).start()
+                if backing_track.stream is not None:
+                    backing_track.click = backing_track.tones[int(click)]
+                else:
+                    Thread(target=play_click, args=(click,), daemon=True).start()
             if chord != practice.step.chord:
                 chord = practice.step.chord
                 for state in states.values():
                     state.reset()
+        backing_track.sync(None if lesson else practice)
         # Every practice mode displays the same enhanced camera frame used by fretboard tracking.
         frame = cv2.flip(enhanced_frame, 1) if mirror else enhanced_frame.copy()
         view_hand = hand
@@ -591,11 +652,41 @@ def run(a, geometry_worker):
         contacts = {}
         if view_hand is not None and (board is not None or show_points):
             contacts = {finger: contact_point(view_hand, finger, a.k) for finger in CHORDS[chord]}
-        if board is not None:
-            board.draw(frame, color=ACCENT_BGR)  # grid first, finger markers on top
+        grid = tracker.display_board(board, now) if tracker is not None else None
+        if grid is not None:
+            grid.draw(frame, max_fret=7, color=ACCENT_BGR if board is not None else GREY)
         if board is not None and not show_points:
-            sweep = practice.strum_sweep if practice is not None else None
+            sweep = practice.strum_sweep if practice is not None and lesson is None else None
             draw_strum_strings(frame, board, chord, sweep=sweep)
+        if lesson is not None:
+            if board is not None:
+                for finger, target in CHORDS[chord].items():
+                    point = board.to_image([target_world(board, *target)])[0]
+                    draw_chord_target(frame, board, tuple(map(int, point)), finger, WHITE, chord)
+            warning = lesson.observe(board, contacts)
+            hint = warning or "按空白鍵採用目前位置"
+            _, controls = show_frame(frame, chord, None, hint, calibrating=True,
+                                     grip_title=lesson.title, cursor=cursor)
+            key = read_key(1)
+            if key == EXIT_KEY or not window_open():
+                break
+            if key in (" ", "s"):
+                if not lesson.save(tracker, enhanced_frame, hand, skip=key == "s"):
+                    continue
+                grip_message = f"已採用 {len(lesson.chords)-lesson.skipped} 個按法，跳過 {lesson.skipped} 個"
+            elif key == "h":
+                grip_message = "已取消按法校正"
+            else:
+                continue
+            lesson = None
+            chord = previous_chord
+            grip_until = time.perf_counter() + 2
+            microphone.reset_for_chord(chord)
+            for state in states.values():
+                state.reset()
+            if practice is not None and practice.mode == "manual" and not practice.complete:
+                practice.move(0)
+            continue
         if show_points:
             if contacts:
                 markers = frame.copy()
@@ -609,10 +700,12 @@ def run(a, geometry_worker):
                 draw_fingering_preview(markers, board, chord, next_step.chord)
             for finger, (string, fret) in CHORDS[chord].items():
                 point = board.to_image([target_world(board, string, fret)])[0]
-                targets[finger] = tuple(map(int, point))
-                draw_finger_target(markers, targets[finger], finger, WHITE)
+                targets.setdefault(finger, tuple(map(int, point)))
+                draw_chord_target(markers, board, tuple(map(int, point)), finger, WHITE, chord)
         if board is None:
-            if tracker is None:
+            if grid is not None:
+                msg = "暫留格線，指位判定暫停"
+            elif tracker is None:
                 msg = calibration_hint
             elif tracker.out_of_view:
                 msg = "前 3 格有一部分出框，請把琴頸移回畫面"
@@ -636,17 +729,23 @@ def run(a, geometry_worker):
             for finger, (want_s, want_f) in CHORDS[chord].items():
                 st = states[finger]
                 u, v = board.to_world([contacts[finger]])[0]
+                correction = tracker.finger_offsets.get(chord, {}).get(finger)
+                if correction is not None:
+                    u, v = np.array([u, v]) - correction
                 smooth_u, smooth_v, detected_correct, correct, show_error = st.observe(
                     float(u), float(v), want_s, want_f, now,
                     board.scale_mm, board.span_nut_mm, board.span_per_fret_mm,
-                    bpm=follow_bpm,
+                    bpm=follow_bpm, mini_barre=chord == "F" and finger == "index",
                 )
                 all_ok &= detected_correct
                 feedback_ok &= correct
                 if markers is not None and not show_points:
                     p = tuple(map(int, board.to_image([(smooth_u, smooth_v)])[0]))
                     if correct:
-                        cv2.circle(markers, targets[finger], TARGET_RADIUS, ACCENT_BGR, 2, cv2.LINE_AA)
+                        if chord == "F" and finger == "index":
+                            draw_chord_target(markers, board, targets[finger], finger, ACCENT_BGR, chord)
+                        else:
+                            cv2.circle(markers, targets[finger], TARGET_RADIUS, ACCENT_BGR, 6, cv2.LINE_AA)
                         cv2.circle(markers, p, 3, ACCENT_BGR, -1, cv2.LINE_AA)
                     elif show_error:
                         cv2.drawMarker(markers, p, RED, cv2.MARKER_TILTED_CROSS, 12, 2, cv2.LINE_AA)
@@ -654,7 +753,8 @@ def run(a, geometry_worker):
                     else:
                         cv2.circle(markers, p, 4, GREY, -1, cv2.LINE_AA)
                 if show_error and first_err is None:
-                    first_err = f"{FINGER_NAMES[finger]}移到第 {want_s} 弦、第 {want_f} 格"
+                    first_err = ("食指小橫按第 1、2 弦第一格" if chord == "F" and finger == "index"
+                                 else f"{FINGER_NAMES[finger]}移到第 {want_s} 弦、第 {want_f} 格")
             hits["all_ok"] += all_ok
             if practice is not None and practice.playing:
                 if all_ok and all(states[f].confirmed_correct for f in contacts):
@@ -683,12 +783,14 @@ def run(a, geometry_worker):
                 practice.report_saved_path = ""
                 print(f"練習結果儲存失敗：{exc}")
 
+        if now < grip_until:
+            msg = grip_message
         _, controls = show_frame(
             frame, chord, practice, msg, show_points=show_points,
             menu_open=menu_open, cursor=cursor,
             selected_preset=active_preset(practice, chord),
             sound_feedback=sound_feedback,
-            metronome_enabled=metronome_enabled,
+            metronome_enabled=metronome_enabled, volume=backing_track.volume,
             recorder=recorder,
         )
         if practice is not None and (practice.playing or paused_for_tracking):
@@ -699,7 +801,26 @@ def run(a, geometry_worker):
             break
         if key == "m":
             mirror = not mirror
+        if key == "h":
+            if tracker is not None:
+                previous_chord = chord
+                lesson = GripCalibration()
+                controls = {}
+                menu_open = paused_for_tracking = False
+                backing_track.sync(None)
+                if practice is not None:
+                    if practice.running_since is not None:
+                        practice.toggle_play(time.perf_counter())
+                    practice.reset_tracking_observation()
+                continue
+            grip_message = "請先按 C 校正"
+            grip_until = time.perf_counter() + 2
+        if key == "t":
+            toggle_playback_policy()
+        if key == "r":
+            restart_practice()
         if key == "c":
+            backing_track.sync(None)
             menu_open = False
             paused_for_tracking = False
             if microphone is not None:
@@ -725,7 +846,7 @@ def run(a, geometry_worker):
                 try:
                     tracker = FretboardTracker(enhanced_frame, corners, hand, geometry_worker)
                     missed_hand_frames = 0
-                except ValueError as exc:
+                except (ValueError, np.linalg.LinAlgError, cv2.error) as exc:
                     tracker = None
                     calibration_hint = f"校正未成功：{exc}"
         if practice is not None and key == " ":
@@ -738,7 +859,7 @@ def run(a, geometry_worker):
                     state.reset()
                 if microphone is not None:
                     microphone.reset_for_chord(chord)
-                if practice.mode == "slow" and board is None:
+                if practice.mode == "slow" and board is None and practice.playback_policy == "tracking":
                     paused_for_tracking = True
                 elif practice.mode == "slow":
                     practice.toggle_play(time.perf_counter())
@@ -748,7 +869,7 @@ def run(a, geometry_worker):
                 # Space during a tracking pause leaves playback paused after recovery.
                 paused_for_tracking = False
                 practice.reset_tracking_observation()
-            elif board is not None or practice.running_since is not None:
+            elif board is not None or practice.running_since is not None or practice.playback_policy == "continuous":
                 if practice.running_since is not None:
                     practice.reset_tracking_observation()
                 practice.toggle_play(time.perf_counter())
@@ -761,6 +882,7 @@ def run(a, geometry_worker):
         tracker.reset_geometry_search()
     if microphone is not None:
         microphone.close()
+    backing_track.close()
     cap.release()
     lm.close()
     if crop_landmarker is not None:
@@ -782,8 +904,10 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--chord", choices=list(CHORDS), help="open the single-chord test instead of the chorus")
     ap.add_argument("--mode", choices=["manual", "slow"], default="slow")
+    ap.add_argument("--playback-policy", choices=["tracking", "continuous"], default="tracking",
+                    help="pause on tracking loss (default) or keep playing continuously")
     ap.add_argument("--strum", choices=["beginner", "standard"], default="beginner",
-                    help="chorus strum pattern: one downstroke per beat (default) or down/up pattern")
+                    help="legacy option; both values use one downstroke per chord")
     ap.add_argument("--bpm", type=int, default=DEFAULT_BPM,
                     help=f"initial practice tempo, {MIN_BPM}-{MAX_BPM} (default: {DEFAULT_BPM})")
     ap.add_argument("--mute", action="store_true", help="keep the visual beat and mute the metronome")
